@@ -57,7 +57,7 @@ run_probe() {
       printf "settings.system.%s=%s\n" "$k" "$(settings get system "$k" 2>/dev/null || echo n/a)"
     done
     echo "--- dumpsys display (modes & refresh) ---"
-    dumpsys display 2>/dev/null | grep -E "mActiveMode|mSupportedModes|mRefreshRate|DisplayModeRecord|renderFrameRate|VoteSummary" | head -n 40
+    dumpsys display 2>/dev/null | grep -E "mActiveMode|mSupportedModes|mRefreshRate|DisplayModeRecord|renderFrameRate|VoteSummary|mIgnorePreferredRefreshRate|frameRateCategoryRate|mModeSwitchingType|mOverrideDisplayInfo" | head -n 45
     echo "--- dumpsys SurfaceFlinger (iDroid panel & composition) ---"
     dumpsys SurfaceFlinger 2>/dev/null | grep -E "iDroid panel|Refresh rate|refresh-rate|HWC layers|DEVICE|CLIENT" | head -n 40
   ' | tr -d '\r'
@@ -74,7 +74,7 @@ run_probe() {
     u=\$(id -u)
     for p in \$(ps -o pid= -u \$u); do
       exe=\$(readlink /proc/\$p/exe 2>/dev/null || true)
-      cmd=\$(tr \"\\0\" \" \" < /proc/\$p/cmdline 2>/dev/null | head -c 120)
+      cmd=\$({ tr \"\\0\" \" \" < /proc/\$p/cmdline; } 2>/dev/null | head -c 120) || cmd=\"\"
       case \"\$exe \$cmd\" in
         *dev.idroid.panel*|*libgpuhost.so*|*libidroidrelay.so*|*libikernel.so*|*backboardd*|*SpringBoard*)
           echo \"PID \$p exe=\$exe cmd=\$cmd\"

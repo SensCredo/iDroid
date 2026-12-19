@@ -48,9 +48,32 @@ void set_nice_delta(int delta) {
   if (target == t_nice) return;
   if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), target) == 0) t_nice = target;
 }
+// Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
+// on, which nothing here does, so a screen thread waiting on background work still gets it
+// done at a third of a processor's share under full load, not a tenth. Negative deltas keep
+// compositor and interactive guest threads ahead of default daemons while remaining below
+// gpu-host and the display link (nice -8).
+constexpr int kNiceCompositor = -6, kNiceUserInteractive = -4, kNiceUserInitiated = -2;
+constexpr int kNiceUtility = 2, kNiceBackground = 6;
+
+void qos_nice_apply_impl(uint32_t qos) {
+  int delta = 0;
+  if (qos == 1 || qos == 2) delta = kNiceBackground;
+  else if (qos == 3) delta = kNiceUtility;
+  else if (qos == 5) delta = kNiceUserInitiated;
+  else if (qos == 6) delta = kNiceUserInteractive;
+  set_nice_delta(delta);
+}
+
+void qos_nice_compositor_impl() { set_nice_delta(kNiceCompositor); }
+
+void qos_nice_background_impl(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
 }  // namespace
 
 void qos_nice_init() {
+  g_qos_nice_apply_fn = nullptr;
+  g_qos_nice_compositor_fn = nullptr;
+  g_qos_nice_background_fn = nullptr;
   errno = 0;
   const int base = getpriority(PRIO_PROCESS, 0);
   if (base == -1 && errno) return;
@@ -64,31 +87,15 @@ void qos_nice_init() {
   g_base_nice = base;
   g_nice_floor = floor < base ? floor : base;
   g_nice_usable = g_qos_nice && back;
-  if (g_qos_nice && !back)
+  if (g_nice_usable) {
+    g_qos_nice_apply_fn = qos_nice_apply_impl;
+    g_qos_nice_compositor_fn = qos_nice_compositor_impl;
+    g_qos_nice_background_fn = qos_nice_background_impl;
+  } else if (g_qos_nice && !back) {
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);
+  }
 }
-
-// Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
-// on, which nothing here does, so a screen thread waiting on background work still gets it
-// done at a third of a processor's share under full load, not a tenth. Negative deltas keep
-// compositor and interactive guest threads ahead of default daemons while remaining below
-// gpu-host and the display link (nice -8).
-constexpr int kNiceCompositor = -6, kNiceUserInteractive = -4, kNiceUserInitiated = -2;
-constexpr int kNiceUtility = 2, kNiceBackground = 6;
-
-void qos_nice_apply(uint32_t qos) {
-  int delta = 0;
-  if (qos == 1 || qos == 2) delta = kNiceBackground;
-  else if (qos == 3) delta = kNiceUtility;
-  else if (qos == 5) delta = kNiceUserInitiated;
-  else if (qos == 6) delta = kNiceUserInteractive;
-  set_nice_delta(delta);
-}
-
-void qos_nice_compositor() { set_nice_delta(kNiceCompositor); }
-
-void qos_nice_background(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
 
 namespace {
 

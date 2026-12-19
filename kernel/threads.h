@@ -60,13 +60,24 @@ void kill_others();
 extern bool g_qos_nice;
 // main: the niceness the process started with, and whether it may go back to it.
 void qos_nice_init();
+// QoS niceness hooks (installed by qos_nice_init() in threads.cpp; null in standalone host
+// unit tests that link iokit/bsd/bsd_fs without threads.cpp, or when --no-qos-nice is set).
+inline void (*g_qos_nice_apply_fn)(uint32_t) = nullptr;
+inline void (*g_qos_nice_compositor_fn)() = nullptr;
+inline void (*g_qos_nice_background_fn)(bool) = nullptr;
 // The calling thread's niceness for XNU thread QoS `qos` (1 maintenance .. 6 user
 // interactive; 0: none, the process's own).
-void qos_nice_apply(uint32_t qos);
+inline void qos_nice_apply(uint32_t qos) {
+  if (__builtin_expect(g_qos_nice_apply_fn != nullptr, 1)) g_qos_nice_apply_fn(qos);
+}
 // The calling thread gives the compositor's swaps (backboardd render server).
-void qos_nice_compositor();
+inline void qos_nice_compositor() {
+  if (__builtin_expect(g_qos_nice_compositor_fn != nullptr, 1)) g_qos_nice_compositor_fn();
+}
 // The calling thread is background (setpriority PRIO_DARWIN_THREAD, PRIO_DARWIN_BG) or not.
-void qos_nice_background(bool background);
+inline void qos_nice_background(bool background) {
+  if (__builtin_expect(g_qos_nice_background_fn != nullptr, 1)) g_qos_nice_background_fn(background);
+}
 
 // The workqueue kqueue has deliverable events: make sure a worker will collect them.
 void kevent_request(bool manager);
