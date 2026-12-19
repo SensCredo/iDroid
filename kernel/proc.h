@@ -117,6 +117,17 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 // keeps from the process before it, as XNU keeps a task's. XNU starts such a process's main
 // thread at user-interactive QoS; a daemon's at the legacy class.
 bool spawned_as_app();
+// Optional hooks installed by proc.cpp (null in standalone host unit tests that link gpu/bsd
+// without proc.cpp).
+inline bool (*g_is_foreground_app_fn)() = nullptr;
+inline bool (*g_take_foreground_promotion_fn)() = nullptr;
+inline bool is_foreground_app_if_wired() {
+  return __builtin_expect(g_is_foreground_app_fn != nullptr, 0) && g_is_foreground_app_fn();
+}
+inline bool take_foreground_promotion_if_wired() {
+  return __builtin_expect(g_take_foreground_promotion_fn != nullptr, 0) &&
+         g_take_foreground_promotion_fn();
+}
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 // execve() of `path` (a guest path) with `argv` from the kernel, from within any trap: the
 // process becomes that program, with a plain environment (PATH) and the added strings

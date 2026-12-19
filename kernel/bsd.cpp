@@ -3860,7 +3860,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // An app's main thread draws its frames: the GPU's host gives it the frame's
         // performance hint (gpu.h) and ikernel applies user-interactive QoS niceness.
         if (app) {
-          gpu::frame_thread();
+          if (proc::is_foreground_app_if_wired())
+            gpu::frame_thread_if_wired(gpu::kFrameRoleActive);
+          else
+            gpu::frame_thread();
           threads::qos_nice_apply(6);
         }
       }
@@ -3872,7 +3875,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_kqueue_np: return kevent::kqueue_create();  // (guard*, guardflags)
     case B_kevent: return kevent::kevent(c, 363, a);
     case B_kevent64: return kevent::kevent(c, 369, a);
-    case B_kevent_qos: return kevent::kevent(c, 374, a);
+    case B_kevent_qos:
+      if (__builtin_expect(proc::take_foreground_promotion_if_wired(), 0))
+        gpu::promote_foreground_if_wired();
+      return kevent::kevent(c, 374, a);
     case B_kevent_id: return kevent::kevent(c, 375, a);
     case B_kqueue_workloop_ctl: return kevent::workloop_ctl(a);
     case B_bsdthread_create: return threads::bsdthread_create(c, a);
@@ -3880,6 +3886,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_workq_open: return Sys::ok();
     case B_workq_kernreturn: return threads::workq_kernreturn(c, a);
     case B_bsdthread_ctl: {
+      if (__builtin_expect(proc::take_foreground_promotion_if_wired(), 0))
+        gpu::promote_foreground_if_wired();
       // (cmd, arg1, arg2, arg3): handle BSDTHREAD_CTL_QOS_MAX_PARALLELISM (0x800) and
       // thread QoS updates (SET_QOS 0x10, SET_SELF 0x100) so user-interactive and background
       // pthreads carry their XNU QoS onto host niceness and ADPF hints.

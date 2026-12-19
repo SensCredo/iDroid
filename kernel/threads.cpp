@@ -40,21 +40,8 @@ int g_base_nice = 0;           // the process's niceness at its start (inherited
 int g_nice_floor = 0;          // lowest nice value permitted by RLIMIT_NICE (clamped <= g_base_nice)
 bool g_nice_usable = false;    // qos_nice_init found it may go back to g_base_nice
 thread_local int t_nice = INT_MIN;  // the target nice value set on this thread (INT_MIN: unset)
+thread_local bool t_compositor = false;  // display compositor thread: keep at least kNiceCompositor
 
-void set_nice_delta_tid(int32_t tid, int delta) {
-  if (!g_nice_usable) return;
-  int target = g_base_nice + delta;
-  if (target < g_nice_floor) target = g_nice_floor;
-  if (target > 19) target = 19;
-  const int32_t self = static_cast<int32_t>(syscall(SYS_gettid));
-  if (tid <= 0 || tid == self) {
-    if (target == t_nice) return;
-    if (setpriority(PRIO_PROCESS, static_cast<id_t>(self), target) == 0) t_nice = target;
-    return;
-  }
-  setpriority(PRIO_PROCESS, static_cast<id_t>(tid), target);
-}
-void set_nice_delta(int delta) { set_nice_delta_tid(0, delta); }
 // Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
 // on, which nothing here does, so a screen thread waiting on background work still gets it
 // done at a third of a processor's share under full load, not a tenth. Negative deltas keep
@@ -62,6 +49,25 @@ void set_nice_delta(int delta) { set_nice_delta_tid(0, delta); }
 // gpu-host and the display link (nice -8).
 constexpr int kNiceCompositor = -6, kNiceUserInteractive = -4, kNiceUserInitiated = -2;
 constexpr int kNiceUtility = 2, kNiceBackground = 6;
+
+void set_nice_delta_tid(int32_t tid, int delta) {
+  if (!g_nice_usable) return;
+  const int32_t self = static_cast<int32_t>(syscall(SYS_gettid));
+  if (tid <= 0 || tid == self) {
+    if (t_compositor && delta > kNiceCompositor) delta = kNiceCompositor;
+    int target = g_base_nice + delta;
+    if (target < g_nice_floor) target = g_nice_floor;
+    if (target > 19) target = 19;
+    if (target == t_nice) return;
+    if (setpriority(PRIO_PROCESS, static_cast<id_t>(self), target) == 0) t_nice = target;
+    return;
+  }
+  int target = g_base_nice + delta;
+  if (target < g_nice_floor) target = g_nice_floor;
+  if (target > 19) target = 19;
+  setpriority(PRIO_PROCESS, static_cast<id_t>(tid), target);
+}
+void set_nice_delta(int delta) { set_nice_delta_tid(0, delta); }
 
 int qos_delta(uint32_t qos) {
   if (qos == 1 || qos == 2) return kNiceBackground;
@@ -73,7 +79,10 @@ int qos_delta(uint32_t qos) {
 
 void qos_nice_apply_impl(uint32_t qos) { set_nice_delta(qos_delta(qos)); }
 
-void qos_nice_compositor_impl() { set_nice_delta(kNiceCompositor); }
+void qos_nice_compositor_impl() {
+  t_compositor = true;
+  set_nice_delta(kNiceCompositor);
+}
 
 void qos_nice_background_impl(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
 
@@ -161,6 +170,7 @@ void* host_thread_main(void* arg) {
   }
   if (s.worker) {
     t_worker = s.worker;
+    t_workqueue_worker = true;
     // A new workqueue thread: build its upcall here, where waiting is allowed.
     bool first = true;
     while (!wq_start_regs(s.worker, s.kevent_flags, &s.regs)) {
@@ -367,7 +377,6 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
   // thread carries no QoS: the process's own niceness.
   const uint32_t qos = (flags & 0x00004000 /*PRIO_QOS*/) ? (flags & 0xfff) : 0;
   qos_nice_apply(qos);
-  if (qos == 6) gpu::register_active_thread_if_wired(0);
   return true;
 }
 
@@ -661,7 +670,9 @@ int worker_count() {
 
 void reset_after_fork() {
   t_worker = nullptr;
+  t_workqueue_worker = false;
   t_constrained_worker = false;
+  t_compositor = false;
   // The child's one thread may be a background worker's copy: the process's own niceness.
   t_nice = INT_MIN;
   qos_nice_apply(0);

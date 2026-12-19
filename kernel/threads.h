@@ -110,6 +110,7 @@ void workloop_request(uint64_t id, int32_t qos);
 // host wait on a constrained worker releases its runnable concurrency slot and wakes a
 // queued constrained request so capping runnable workers near ncpu cannot deadlock.
 inline thread_local bool t_constrained_worker = false;
+inline thread_local bool t_workqueue_worker = false;
 inline void (*g_blocking_enter)(bool*) = nullptr;
 inline void (*g_blocking_leave)(bool) = nullptr;
 

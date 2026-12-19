@@ -133,6 +133,7 @@ void frame_thread(bool compositor = false);
 inline void (*g_frame_thread_tid_fn)(int32_t tid, uint32_t role) = nullptr;
 inline void (*g_register_active_thread_fn)(int32_t tid) = nullptr;
 inline void (*g_mark_compositor_fn)() = nullptr;
+inline void (*g_promote_foreground_fn)() = nullptr;
 
 inline void frame_thread_if_wired(uint32_t role) {
   if (__builtin_expect(g_frame_thread_tid_fn != nullptr, 0)) g_frame_thread_tid_fn(0, role);
@@ -145,6 +146,11 @@ inline void register_active_thread_if_wired(int32_t tid = 0) {
 // Marks the current process as the display compositor (called on first SwapEnd).
 inline void mark_compositor_if_wired() {
   if (__builtin_expect(g_mark_compositor_fn != nullptr, 0)) g_mark_compositor_fn();
+}
+// Promotes the current process's main, GPU completion, and active secondary threads into the
+// guest ADPF active tier when RunningBoard brings the app to the foreground.
+inline void promote_foreground_if_wired() {
+  if (__builtin_expect(g_promote_foreground_fn != nullptr, 0)) g_promote_foreground_fn();
 }
 
 // The single-layer case with no outstanding release from the previous swap. `swap` and

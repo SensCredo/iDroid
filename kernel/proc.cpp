@@ -195,6 +195,7 @@ struct Proc {
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
+  uint32_t fg_gen;                // bumped when RunningBoard promotes task_role to FOREGROUND (1)
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
   struct rusage children_ru;      // RUSAGE_CHILDREN: the guest children its wait4 collected (kept
@@ -248,6 +249,7 @@ static_assert(std::atomic<MemoryPressure>::is_always_lock_free);
 static_assert(sizeof(std::atomic<MemoryPressure>) == sizeof(std::atomic<int32_t>));
 Table* g;
 int g_self = 0;  // slot (== task) of this process
+std::atomic<uint32_t> g_seen_fg_gen{0};
 
 Proc& self() { return g->procs[g_self]; }
 
@@ -677,6 +679,7 @@ void init_first(int32_t pid) {
   p.coalition_id[1] = 2;
   p.start_abstime = commpage::absolute_time();
   g_self = 0;
+  g_seen_fg_gen.store(0, std::memory_order_relaxed);
 }
 
 int32_t self_pid() { return self().pid; }
@@ -1387,6 +1390,33 @@ static std::atomic<int> g_ending{0};
 static uint32_t g_proc_type = 0;
 
 bool spawned_as_app() { return g_proc_type == 0x100 || g_proc_type == 0x200; }
+
+namespace {
+bool is_foreground_app_impl() {
+  if (g) {
+    const int32_t role = __atomic_load_n(&self().task_role, __ATOMIC_ACQUIRE);
+    if (role != 0) return role == 1 /*TASK_FOREGROUND_APPLICATION*/;
+    if (strstr(self().path, ".appex/") != nullptr) return false;
+    if (strstr(self().path, "WidgetRenderer") != nullptr) return false;
+  }
+  return g_proc_type == 0x100 /*POSIX_SPAWN_PROC_TYPE_APP_DEFAULT*/;
+}
+
+bool take_foreground_promotion_impl() {
+  if (!g) return false;
+  const uint32_t cur = __atomic_load_n(&self().fg_gen, __ATOMIC_RELAXED);
+  uint32_t seen = g_seen_fg_gen.load(std::memory_order_relaxed);
+  if (__builtin_expect(cur == seen, 1)) return false;
+  return g_seen_fg_gen.compare_exchange_strong(seen, cur, std::memory_order_acq_rel);
+}
+
+struct ProcHooksInit {
+  ProcHooksInit() {
+    g_is_foreground_app_fn = is_foreground_app_impl;
+    g_take_foreground_promotion_fn = take_foreground_promotion_impl;
+  }
+} g_proc_hooks_init;
+}  // namespace
 
 void stay_if_ending() {
   const int by = g_ending.load(std::memory_order_acquire);
@@ -2566,6 +2596,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // Child (or exec in place).
   if (!setexec) {
     g_self = pslot;
+    g_seen_fg_gen.store(0, std::memory_order_relaxed);
     claim_reservation_or_exit(pslot, pid);
     ipc::become_task(slot);
     threads::reset_after_fork();
@@ -2578,6 +2609,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   } else {
+    g_seen_fg_gen.store(0, std::memory_order_relaxed);
     // Collapse any per-thread __pthread_chdir into the process cwd before PSFA_CHDIR runs.
     path::fork_child();
     set_cwd(path::process_cwd());
@@ -2754,6 +2786,7 @@ trap::Sys fork() {
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
   g_self = pslot;
+  g_seen_fg_gen.store(0, std::memory_order_relaxed);
   claim_reservation_or_exit(pslot, pid);
   ipc::become_task(slot);
   threads::reset_after_fork();
@@ -2780,6 +2813,7 @@ static void prepare_exec_replace() {
   stay_if_ending();
   threads::kill_others();
   threads::reset_after_fork();
+  g_seen_fg_gen.store(0, std::memory_order_relaxed);
   kevent::reset_after_exec();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
@@ -3839,7 +3873,10 @@ trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role) {
   Proc* p = pid ? by_pid(pid) : &self();
   if (!p || p->exited) return trap::Sys::fail(d::ESRCH_);
   if (!may_access_role(*p)) return trap::Sys::fail(d::EPERM_);
-  p->task_role = kRoleOfDarwinRole[darwin_role];
+  const int32_t new_role = kRoleOfDarwinRole[darwin_role];
+  const bool became_fg = new_role == 1 /*TASK_FOREGROUND_APPLICATION*/ && p->task_role != 1;
+  __atomic_store_n(&p->task_role, new_role, __ATOMIC_RELEASE);
+  if (became_fg) __atomic_add_fetch(&p->fg_gen, 1, __ATOMIC_RELEASE);
   return trap::Sys::ok();
 }
 
@@ -3863,7 +3900,9 @@ bool set_task_role_of_pid(int32_t pid, int32_t role) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited) return false;
-  p->task_role = role;
+  const bool became_fg = role == 1 /*TASK_FOREGROUND_APPLICATION*/ && p->task_role != 1;
+  __atomic_store_n(&p->task_role, role, __ATOMIC_RELEASE);
+  if (became_fg) __atomic_add_fetch(&p->fg_gen, 1, __ATOMIC_RELEASE);
   return true;
 }
 

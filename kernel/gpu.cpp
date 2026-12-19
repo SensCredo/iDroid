@@ -29,6 +29,7 @@
 #include "memobj.h"
 #include "path.h"
 #include "pidfd.h"
+#include "proc.h"
 #include "shm.h"
 #include "threads.h"
 #include "vm.h"
@@ -97,7 +98,7 @@ static_assert(sizeof(Record) == 48);
 constexpr uint32_t kRecordMagic = 0x56444749;
 
 // Per-process guest ADPF promotion state (reset on fork/exec).
-constexpr int kMaxActiveSecondaryThreads = 4;
+constexpr int kMaxActiveSecondaryThreads = 2;
 std::atomic<bool> g_compositor_process{false};
 std::atomic<bool> g_open_promoted{false};
 std::atomic<bool> g_has_open_context{false};
@@ -119,6 +120,7 @@ void reset_frame_promotion() {
 void frame_thread_tid_impl(int32_t tid, uint32_t role);
 void register_active_thread_impl(int32_t tid);
 void mark_compositor_impl();
+void promote_foreground_impl();
 
 // Set before the first fork, and so the same in every process.
 bool g_present = false;
@@ -623,14 +625,17 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     const int pid = getpid();
     if (wait_boost_pid != pid) {
       wait_boost_pid = pid;
-      threads::qos_nice_apply(6);
+      const bool comp = g_compositor_process.load(std::memory_order_relaxed);
+      if (comp)
+        threads::qos_nice_compositor();
+      else
+        threads::qos_nice_apply(6);
       const int32_t self_tid = static_cast<int32_t>(syscall(SYS_gettid));
       int32_t expected = 0;
       g_wait_tid.compare_exchange_strong(expected, self_tid, std::memory_order_relaxed);
-      if (g_wait_registered.fetch_add(1, std::memory_order_relaxed) < 2) {
-        frame_thread_tid_impl(self_tid, g_compositor_process.load(std::memory_order_relaxed)
-                                            ? kFrameRoleCompositor
-                                            : kFrameRoleActive);
+      if ((comp || proc::is_foreground_app_if_wired()) &&
+          g_wait_registered.fetch_add(1, std::memory_order_relaxed) < 1) {
+        frame_thread_tid_impl(self_tid, comp ? kFrameRoleCompositor : kFrameRoleActive);
       }
     }
   }
@@ -688,10 +693,9 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     }
   }
   if (promote_main) {
-    const uint32_t role = g_compositor_process.load(std::memory_order_relaxed)
-                              ? kFrameRoleCompositor
-                              : kFrameRoleActive;
-    frame_thread_tid_impl(getpid(), role);
+    const bool comp = g_compositor_process.load(std::memory_order_relaxed);
+    if (comp || proc::is_foreground_app_if_wired())
+      frame_thread_tid_impl(getpid(), comp ? kFrameRoleCompositor : kFrameRoleActive);
   }
   return 0;
 }
@@ -755,6 +759,7 @@ bool use_host(const char* socket_path) {
     g_frame_thread_tid_fn = frame_thread_tid_impl;
     g_register_active_thread_fn = register_active_thread_impl;
     g_mark_compositor_fn = mark_compositor_impl;
+    g_promote_foreground_fn = promote_foreground_impl;
   }
   return ok;
 }
@@ -1145,11 +1150,14 @@ void frame_thread_tid_impl(int32_t tid, uint32_t role) {
 
 void register_active_thread_impl(int32_t tid) {
   if (g_host.empty()) return;
+  if (tid <= 0 && threads::t_workqueue_worker) return;
   const bool comp = g_compositor_process.load(std::memory_order_relaxed);
-  if (!comp && !g_has_open_context.load(std::memory_order_relaxed)) return;
+  if (!comp &&
+      (!g_has_open_context.load(std::memory_order_relaxed) || !proc::is_foreground_app_if_wired()))
+    return;
   if (g_active_count.load(std::memory_order_relaxed) >= kMaxActiveSecondaryThreads) return;
   if (tid <= 0) tid = static_cast<int32_t>(syscall(SYS_gettid));
-  if (tid == getpid()) return;  // main thread is already promoted on OpenContext
+  if (tid == getpid()) return;  // main thread is already promoted on OpenContext / foreground
   for (int i = 0; i < kMaxActiveSecondaryThreads; ++i) {
     int32_t cur = g_active_tids[i].load(std::memory_order_relaxed);
     if (cur == tid) return;
@@ -1164,11 +1172,27 @@ void register_active_thread_impl(int32_t tid) {
 
 void mark_compositor_impl() {
   if (g_compositor_process.exchange(true, std::memory_order_relaxed)) return;
+  frame_thread_tid_impl(getpid(), kFrameRoleCompositor);
   const int32_t wtid = g_wait_tid.load(std::memory_order_relaxed);
-  if (wtid > 0) frame_thread_tid_impl(wtid, kFrameRoleCompositor);
+  if (wtid > 0) {
+    threads::qos_nice_compositor_tid(wtid);
+    frame_thread_tid_impl(wtid, kFrameRoleCompositor);
+  }
   for (int i = 0; i < kMaxActiveSecondaryThreads; ++i) {
     const int32_t tid = g_active_tids[i].load(std::memory_order_relaxed);
     if (tid > 0) frame_thread_tid_impl(tid, kFrameRoleCompositor);
+  }
+}
+
+void promote_foreground_impl() {
+  if (g_host.empty()) return;
+  if (g_compositor_process.load(std::memory_order_relaxed)) return;
+  frame_thread_tid_impl(getpid(), kFrameRoleActive);
+  const int32_t wtid = g_wait_tid.load(std::memory_order_relaxed);
+  if (wtid > 0) frame_thread_tid_impl(wtid, kFrameRoleActive);
+  for (int i = 0; i < kMaxActiveSecondaryThreads; ++i) {
+    const int32_t tid = g_active_tids[i].load(std::memory_order_relaxed);
+    if (tid > 0) frame_thread_tid_impl(tid, kFrameRoleActive);
   }
 }
 }  // namespace
