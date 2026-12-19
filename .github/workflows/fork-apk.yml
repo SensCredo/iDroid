@@ -20,7 +20,7 @@ permissions:
 
 env:
   NDK_VERSION: 29.0.14206865
-  BETA_APK_URL: https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
+  BETA_APK_URL: https://github.com/tiann/iDroid/releases/download/v0.11.0/iDroid-v0.11.0.apk
 
 jobs:
   build:
