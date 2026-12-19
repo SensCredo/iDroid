@@ -57,6 +57,24 @@ struct Fake {
   std::map<int32_t, std::string> guests;  // iOS's threads that stand, by id, with their names
   bool refuse_guests = false;             // a session with any of them in it is refused
   int guest_reads = 0;                    // names of iOS's threads read
+  // API 36 GraphicsPipeline session config mock state.
+  struct Config {
+    std::vector<int32_t> tids;
+    int64_t target = 0;
+    bool graphics_pipeline = false;
+  };
+  Config current_cfg;
+  int cfg_creates = 0, cfg_releases = 0;
+  int gp_creates = 0;
+  int gp_create_rc = 0;
+  bool gp_nonnull_on_error = false;
+  int gp_session_token = 0;
+  std::vector<Config> gp_made;
+  std::vector<void*> report_sessions;
+  std::vector<void*> report2_sessions;
+  std::vector<void*> notify_sessions;
+  std::vector<void*> set_threads_sessions;
+  std::vector<void*> closed_sessions;
 };
 
 Fake* g;
@@ -105,7 +123,11 @@ void* seam_create(void*, const int32_t* tids, size_t size, int64_t) {
   return size > g->refuse_above ? nullptr : static_cast<void*>(g);
 }
 int seam_update_target(void*, int64_t target) { g->targets.push_back(target); return 0; }
-int seam_report(void*, int64_t actual) { g->reports.push_back(actual); return 0; }
+int seam_report(void* s, int64_t actual) {
+  g->report_sessions.push_back(s);
+  g->reports.push_back(actual);
+  return 0;
+}
 void* seam_wd_create() {
   ++g->wd_creates;
   return &g->current_wd;
@@ -115,14 +137,19 @@ void seam_wd_set_start(void* wd, int64_t ns) { static_cast<Fake::WorkDurationSam
 void seam_wd_set_total(void* wd, int64_t ns) { static_cast<Fake::WorkDurationSample*>(wd)->total = ns; }
 void seam_wd_set_cpu(void* wd, int64_t ns) { static_cast<Fake::WorkDurationSample*>(wd)->cpu = ns; }
 void seam_wd_set_gpu(void* wd, int64_t ns) { static_cast<Fake::WorkDurationSample*>(wd)->gpu = ns; }
-int seam_report2(void*, void* wd) {
+int seam_report2(void* s, void* wd) {
   if (g->report2_rc != 0) return g->report2_rc;
+  g->report2_sessions.push_back(s);
   g->reports2.push_back(*static_cast<Fake::WorkDurationSample*>(wd));
   return 0;
 }
-void seam_close(void*) { ++g->closes; }
-int seam_set_threads(void*, const pid_t* tids, size_t size) {
+void seam_close(void* s) {
+  ++g->closes;
+  g->closed_sessions.push_back(s);
+}
+int seam_set_threads(void* s, const pid_t* tids, size_t size) {
   ++g->sets;
+  g->set_threads_sessions.push_back(s);
   g->set_to.emplace_back(tids, tids + size);
   if (has_refused_tid(tids, size)) {
     if (g->drop_refused_tid_on_next_scan) {
@@ -135,8 +162,32 @@ int seam_set_threads(void*, const pid_t* tids, size_t size) {
   return size > g->refuse_above ? -1 : 0;
 }
 int seam_max_threads(void*) { return g->cap; }
-int seam_notify_workload_increase(void*, bool cpu, bool gpu, const char* name) {
+int seam_notify_workload_increase(void* s, bool cpu, bool gpu, const char* name) {
+  g->notify_sessions.push_back(s);
   g->workload_increases.push_back({cpu, gpu, name ? name : ""});
+  return 0;
+}
+void* seam_cfg_create() {
+  ++g->cfg_creates;
+  g->current_cfg = {};
+  return &g->current_cfg;
+}
+void seam_cfg_release(void*) { ++g->cfg_releases; }
+int seam_cfg_set_tids(void* cfg, const int32_t* tids, size_t size) {
+  static_cast<Fake::Config*>(cfg)->tids.assign(tids, tids + size);
+  return 0;
+}
+void seam_cfg_set_target(void* cfg, int64_t ns) { static_cast<Fake::Config*>(cfg)->target = ns; }
+void seam_cfg_set_gp(void* cfg, bool on) { static_cast<Fake::Config*>(cfg)->graphics_pipeline = on; }
+int seam_create_using_config(void*, void* cfg, void** out) {
+  ++g->gp_creates;
+  const auto& c = *static_cast<Fake::Config*>(cfg);
+  g->gp_made.push_back(c);
+  if (g->gp_create_rc != 0) {
+    *out = g->gp_nonnull_on_error ? static_cast<void*>(&g->gp_session_token) : nullptr;
+    return g->gp_create_rc;
+  }
+  *out = static_cast<void*>(&g->gp_session_token);
   return 0;
 }
 int64_t seam_preferred_rate(void*) { return g->rate; }
@@ -1320,6 +1371,138 @@ void test_guest_three_tier_ranking() {
   check(!fake.set_to.empty() && has(fake.set_to.back(), 400) && has(fake.set_to.back(), 500) &&
             has(fake.set_to.back(), 501),
         "overflowing kMaxGuests with kGuestApp widgets never evicts kGuestCompositor or kGuestActive");
+
+  // When > 32 kGuestActive threads accumulate, re-promoting an older kGuestActive app refreshes
+  // it to the front of kGuestActive and pulls it back into the 32-slot session.
+  for (int32_t tid = 900; tid < 935; ++tid) {
+    fake.guests[tid] = "App";
+    hint.add_guest_tier(tid, FrameHint::kGuestActive);
+  }
+  fake.now += 10000000;
+  hint.report(5000000, 8333333);
+  check(!has(fake.set_to.back(), 501), "older kGuestActive app is displaced once 35 newer kGuestActive threads join");
+  hint.add_guest_tier(501, FrameHint::kGuestActive);
+  fake.now += 10000000;
+  hint.report(5000000, 8333333);
+  check(has(fake.set_to.back(), 501) && has(fake.set_to.back(), 400),
+        "re-promoting an older kGuestActive app moves it to the top of kGuestActive and restores it to the session");
+}
+
+void test_graphics_pipeline_session() {
+  auto gp_seams = [] {
+    FrameHint::Seams s = test_seams();
+    s.report2 = seam_report2;
+    s.work_duration_create = seam_wd_create;
+    s.work_duration_release = seam_wd_release;
+    s.work_duration_set_start = seam_wd_set_start;
+    s.work_duration_set_total = seam_wd_set_total;
+    s.work_duration_set_cpu = seam_wd_set_cpu;
+    s.work_duration_set_gpu = seam_wd_set_gpu;
+    s.config_create = seam_cfg_create;
+    s.config_release = seam_cfg_release;
+    s.config_set_tids = seam_cfg_set_tids;
+    s.config_set_target = seam_cfg_set_target;
+    s.config_set_graphics_pipeline = seam_cfg_set_gp;
+    s.create_session_using_config = seam_create_using_config;
+    return s;
+  };
+
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 900;
+    fake.cap = 5;
+    fake.now = 1000000000;
+    fake.threads = {100, 101, 200, 201, 202, 203, 300, 400, 900};
+    fake.window = {300};
+    fake.frame = {200, 201, 202, 203};
+    fake.vgpu = {100, 101};
+    fake.guests = {{500, "SpringBoard"}};
+    {
+      FrameHint hint(seam_say, gp_seams(), &fake);
+      hint.add_guest(500);
+      const int64_t period = 8333333;
+      const int64_t target = (period * 3) / 4;
+      const int64_t floor = target + target / 8;
+
+      // Frame 1: creates full 9-thread ordinary session + 5-thread GraphicsPipeline session.
+      hint.report(2000000, period, true, false, 8500000);
+      check(fake.gp_creates == 1 && fake.cfg_creates == 1 && fake.cfg_releases == 1 &&
+                fake.gp_made[0].graphics_pipeline &&
+                fake.gp_made[0].tids == std::vector<int32_t>({900, 300, 200, 201, 202}),
+            "API 36 creates a 5-thread GraphicsPipeline session with reporter, window, and top kFrame threads");
+      check(fake.made.size() == 2 && fake.made[0].size() == 9 &&
+                fake.reports2.size() == 1 && fake.report2_sessions[0] == &fake.gp_session_token &&
+                fake.reports2[0].gpu == 8500000 && fake.reports.size() == 2,
+            "with GraphicsPipeline session active, report2 targets gpu_session while ordinary and guest sessions stay scalar");
+
+      // Frame 2 (active 120 Hz, gpu_ns == 0): carries forward recent 8.5 ms GPU time into gpu_session.
+      fake.now += period;
+      hint.report(1800000, period, true, false, 0);
+      check(fake.reports2.size() == 2 && fake.reports2[1].cpu == floor && fake.reports2[1].gpu == 8500000 &&
+                fake.reports2[1].total == 8500000,
+            "active zero-gpu frame reuses recent GPU duration on gpu_session");
+
+      // Frame 3 (active 120 Hz, small gpu_ns = 2.0 ms): floors GPU duration at active_floor.
+      fake.now += period;
+      hint.report(1800000, period, true, false, 2000000);
+      check(fake.reports2.size() == 3 && fake.reports2[2].cpu == floor && fake.reports2[2].gpu == floor,
+            "active small-gpu frame holds gpu_session at active_floor so GPU clocks stay boosted");
+
+      // Frame 4 (missed 120 Hz cadence, gpu_ns == 0): boosts gpu_session up to 2x target.
+      fake.now += period * 2;
+      hint.report(1800000, period, true, false, 0);
+      check(fake.reports2.size() == 4 && fake.reports2[3].cpu == target * 2 &&
+                fake.reports2[3].gpu == target * 2,
+            "missed 120 Hz frame boosts gpu_session GPU duration up to 2x target");
+
+      // Frame 5 (sparse 100 ms update): skips reports on all sessions including gpu_session.
+      const size_t r2_before = fake.reports2.size();
+      const size_t r_before = fake.reports.size();
+      fake.now += 100000000;
+      hint.report(1500000, period, true, false, 0);
+      check(fake.reports2.size() == r2_before && fake.reports.size() == r_before,
+            "sparse idle update skips gpu_session reports too");
+
+      // Frame 6 (idle resume >250 ms, gpu_ns == 0): notifies gpu_session with gpu=true and
+      // ordinary/guest sessions with gpu=false, and boosts gpu_session to 2x target.
+      fake.now += 300000000;
+      hint.report(2000000, period, true, false, 0);
+      check(fake.workload_increases.size() == 3 &&
+                fake.notify_sessions[0] == &fake.gp_session_token &&
+                fake.workload_increases[0].cpu && fake.workload_increases[0].gpu &&
+                !fake.workload_increases[1].gpu && !fake.workload_increases[2].gpu,
+            "idle resume notifies GPU increase on gpu_session and CPU-only on ordinary/guest sessions");
+      check(fake.reports2.size() == r2_before + 1 && fake.reports2.back().gpu == target * 2,
+            "idle resume with zero measured GPU time still wakes GPU DVFS at 2x target");
+    }
+    check(fake.closes == 1 && fake.closed_sessions[0] == &fake.gp_session_token,
+          "FrameHint destructor closes GraphicsPipeline session");
+  }
+
+  // Refusal with rc != 0 and non-null sessionOut closes the leaked handle, does not retry,
+  // and leaves ordinary session using report2 fallback.
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 900;
+    fake.cap = 5;
+    fake.gp_create_rc = 16;  // EBUSY
+    fake.gp_nonnull_on_error = true;
+    fake.threads = {200, 300, 900};
+    fake.now = 1000000000;
+    FrameHint hint(seam_say, gp_seams(), &fake);
+    hint.report(2000000, 8333333, true, false, 6000000);
+    check(fake.gp_creates == 1 && fake.closes == 1 && fake.closed_sessions[0] == &fake.gp_session_token &&
+              logged("graphics pipeline session of 3 threads refused (rc 16)") == 1,
+          "refused createSessionUsingConfig closes non-null sessionOut and logs once");
+    check(fake.reports2.size() == 1 && fake.report2_sessions[0] == static_cast<void*>(&fake),
+          "after GraphicsPipeline refusal, ordinary session falls back to report2");
+    fake.threads.push_back(201);
+    fake.now += 2500000000;
+    hint.report(2000000, 8333333, true, false, 6000000);
+    check(fake.gp_creates == 1, "refused GraphicsPipeline session is not retried on later scans");
+  }
 }
 
 int main() {
@@ -1357,6 +1540,7 @@ int main() {
   test_guest_cadence_and_async_reporter();
   test_queue_tier_and_fast_core_admit();
   test_guest_three_tier_ranking();
+  test_graphics_pipeline_session();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
