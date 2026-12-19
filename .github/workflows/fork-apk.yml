@@ -135,8 +135,19 @@ jobs:
         id: apk
         run: |
           set -euo pipefail
-          scripts/build-apk.sh | tee build/apk.log
-          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          # Fetch upstream release tags so git describe produces a real version name on forks
+          # created without tags (avoiding build-apk.sh's "no git tag" fallback).
+          git fetch --no-recurse-submodules https://github.com/tiann/iDroid.git 'refs/tags/v*:refs/tags/v*' || true
+          if ! scripts/build-apk.sh > build/apk.log 2>&1; then
+            cat build/apk.log
+            echo "::error::$(tail -n 15 build/apk.log | tr '\n' ' ')"
+            exit 1
+          fi
+          cat build/apk.log
+          if grep '^build-apk.sh: no' build/apk.log; then
+            echo "::error::$(grep '^build-apk.sh: no' build/apk.log | tr '\n' ' ')"
+            exit 1
+          fi
           unzip -l build/apk/idroid.apk > build/apk-contents.txt
           for lib in libikernel.so libgpuhost.so libidroidpanel.so libidroidrelay.so \
                      libfwprep.so libreims_vgpu.so libidroid_vulkan.so \
