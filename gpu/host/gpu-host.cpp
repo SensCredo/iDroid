@@ -70,6 +70,7 @@
 #include <ctime>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -513,6 +514,7 @@ class Host {
     perf_.init();
     peers_.start([this](uint64_t watch_id) { on_peer_gone(watch_id); });
     service_ = std::thread([this] { service_loop(); });
+    if (g_frame_hint) hint_thread_ = std::thread([this] { hint_loop(); });
     if (shared_pipelines_ && (taken_ & RGFX_FEATURE_PIPELINE_ANSWERS))
       seed_shared_pipelines();
     RgfxDeviceInfo info;
@@ -1492,7 +1494,7 @@ class Host {
     if (tid <= 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return kIOReturnBadArgument;
     snprintf(task, sizeof task, "/proc/%d/task/%d", cred.pid, tid);
     if (access(task, F_OK) != 0) return kIOReturnBadArgument;
-    if (g_frame_hint) frame_hint_.add_guest(tid, compositor);
+    if (g_frame_hint) enqueue_hint_guest(tid, compositor);
     return kIOReturnSuccess;
   }
 
@@ -3720,9 +3722,11 @@ class Host {
       }
     }
     const uint64_t gpu_ns = frame_gpu_ns_.exchange(0, std::memory_order_relaxed);
-    if (actual_ns && period_ns && g_frame_hint)
-      frame_hint_.report(actual_ns, static_cast<int64_t>(period_ns), drawn, placement_fd_ >= 0,
-                         static_cast<int64_t>(std::min<uint64_t>(gpu_ns, 999999999ull)));
+    if (actual_ns && period_ns && g_frame_hint) {
+      enqueue_hint_report(actual_ns, static_cast<int64_t>(period_ns), drawn, placement_fd_ >= 0,
+                          static_cast<int64_t>(std::min<uint64_t>(gpu_ns, 999999999ull)),
+                          static_cast<int32_t>(syscall(SYS_gettid)), static_cast<int64_t>(now));
+    }
     return kIOReturnSuccess;
   }
 
@@ -3936,8 +3940,83 @@ class Host {
   static constexpr int kHiddenPresentWaitMs = 500;  // paces backgrounded-app presents to ~2 Hz while keeping panel-link fallback alive
   int present_drawn_ms_ = kPresentDrawnMs;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
+  struct HintEvent {
+    bool is_guest = false;
+    int32_t tid = 0;
+    bool compositor = false;
+    int64_t actual_ns = 0;
+    int64_t period_ns = 0;
+    bool drawn = true;
+    bool placement_scans = false;
+    int64_t gpu_ns = 0;
+    int64_t at_ns = 0;
+  };
+
+  void enqueue_hint_guest(int32_t tid, bool compositor) {
+    {
+      std::lock_guard<std::mutex> hold(hint_lock_);
+      if (hint_queue_.size() >= 64) return;
+      HintEvent ev;
+      ev.is_guest = true;
+      ev.tid = tid;
+      ev.compositor = compositor;
+      hint_queue_.push_back(ev);
+    }
+    hint_cv_.notify_one();
+  }
+
+  void enqueue_hint_report(int64_t actual_ns, int64_t period_ns, bool drawn, bool placement_scans,
+                           int64_t gpu_ns, int32_t reporter_tid, int64_t at_ns) {
+    {
+      std::lock_guard<std::mutex> hold(hint_lock_);
+      // Keep the presenting thread completely non-blocking even if Binder / PowerHAL stalls.
+      if (hint_queue_.size() >= 16) {
+        auto it = std::find_if(hint_queue_.begin(), hint_queue_.end(),
+                               [](const HintEvent& e) { return !e.is_guest; });
+        if (it != hint_queue_.end()) hint_queue_.erase(it);
+      }
+      HintEvent ev;
+      ev.is_guest = false;
+      ev.tid = reporter_tid;
+      ev.actual_ns = actual_ns;
+      ev.period_ns = period_ns;
+      ev.drawn = drawn;
+      ev.placement_scans = placement_scans;
+      ev.gpu_ns = gpu_ns;
+      ev.at_ns = at_ns;
+      hint_queue_.push_back(ev);
+    }
+    hint_cv_.notify_one();
+  }
+
+  void hint_loop() {
+    // Prefix `rvg-` classifies this thread as ThreadKind::kLibrary (excluded from ADPF/pinning)
+    // so synchronous ADPF Binder IPC (setThreads, createSession, reportActualWorkDuration2) never
+    // blocks display-link-rx between frames.
+    pthread_setname_np(pthread_self(), "rvg-frame-hint");
+    for (;;) {
+      HintEvent ev;
+      {
+        std::unique_lock<std::mutex> hold(hint_lock_);
+        hint_cv_.wait(hold, [this] { return !hint_queue_.empty(); });
+        ev = hint_queue_.front();
+        hint_queue_.pop_front();
+      }
+      if (ev.is_guest) {
+        frame_hint_.add_guest(ev.tid, ev.compositor);
+      } else {
+        frame_hint_.report(ev.actual_ns, ev.period_ns, ev.drawn, ev.placement_scans, ev.gpu_ns,
+                           ev.tid, ev.at_ns);
+      }
+    }
+  }
+
   std::atomic<uint64_t> frame_gpu_ns_{0};  // GPU execution time accumulated since the last present
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
+  std::mutex hint_lock_;
+  std::condition_variable hint_cv_;
+  std::deque<HintEvent> hint_queue_;
+  std::thread hint_thread_;
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
   std::atomic<uint64_t> hide_epoch_{0};  // advanced under present_lock_, sampled before waiting
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock

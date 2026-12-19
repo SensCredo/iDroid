@@ -210,25 +210,27 @@ class FrameHint {
   // durations reach the hint service; only confirmed draws are logged as swap-to-picture times.
   // When `gpu_ns` is positive and Android 15+ AWorkDuration / reportActualWorkDuration2 are
   // available, the GPU host's own session reports both CPU and GPU durations so the power HAL
-  // can scale GPU clocks alongside CPU uclamp.
+  // can scale GPU clocks alongside CPU uclamp. `reporter_tid` and `at_ns` allow an async worker
+  // thread to report on behalf of the presenting thread without blocking it on Binder IPC.
   // Nothing for a time of none, or one a second or more (a guest that stood still, not a frame).
   void report(int64_t actual_ns, int64_t period_ns, bool drawn = true, bool placement_scans = false,
-              int64_t gpu_ns = 0) {
+              int64_t gpu_ns = 0, int32_t reporter_tid = 0, int64_t at_ns = 0) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
     if (gpu_ns < 0 || gpu_ns >= kSecondNs) gpu_ns = 0;
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || !load()) return;
-    const int64_t now = seams_.now();
+    const int64_t now = at_ns > 0 ? at_ns : seams_.now();
+    const int32_t self = reporter_tid > 0 ? reporter_tid : seams_.self();
     if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) {
       // Start with a live scan. After idle, keep reporting on the old session
       // until a new placement scan arrives instead of walking /proc at resume.
       if (!placement_scans || threads_at_ < 0)
-        update_threads(now, seams_.threads(), nullptr);
+        update_threads(now, seams_.threads(), nullptr, self);
       else if (pending_at_ > threads_at_ && now - pending_at_ <= 500000000) {
         std::vector<int32_t> ids;
         ids.reserve(pending_.size());
         for (const Thread& t : pending_) ids.push_back(t.tid);
-        update_threads(now, std::move(ids), pending_.data());
+        update_threads(now, std::move(ids), pending_.data(), self);
       }
     }
     if (unsupported_) return;
@@ -256,6 +258,28 @@ class FrameHint {
     else if (sparse_since_ < 0)
       sparse_since_ = last_report_at_;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
+    // actual_ns only measures SwapEnd -> picture inside gpu-host, not the guest CPU work
+    // (SpringBoard, backboardd, foreground apps) before SwapEnd. On fast GPUs that finish
+    // SwapEnd -> picture in ~1.5-2.5 ms against a 6.25 ms 120 Hz target, passing raw actual_ns
+    // to guest_session_ drives guest uclamp_min down to near-zero mid-scroll even when the guest
+    // drops 120 Hz refreshes. Hold guest uclamp steady during on-cadence active animation and
+    // report cadence misses up to 2x target (backing off for sustained steady 60 Hz playback).
+    int64_t guest_reported_ns = reported_ns;
+    if (!resume && active) {
+      const int64_t missed_thresh = period_ns + period_ns / 4;
+      if (gap > missed_thresh) {
+        const bool half_rate = period_ns < 12000000 && gap >= (period_ns * 7) / 4 &&
+                               gap <= (period_ns * 9) / 4 && actual_ns < effective_target;
+        steady_half_rate_ = half_rate ? std::min(steady_half_rate_ + 1, 16) : 0;
+        if (steady_half_rate_ < 8)
+          guest_reported_ns = std::max(reported_ns, std::min(gap, effective_target * 2));
+      } else {
+        steady_half_rate_ = 0;
+        guest_reported_ns = std::max(reported_ns, effective_target);
+      }
+    } else {
+      steady_half_rate_ = 0;
+    }
     last_report_at_ = now;
     if (session_) {
       if (resume && seams_.notify_workload_increase)
@@ -266,7 +290,7 @@ class FrameHint {
     if (guest_session_) {
       if (resume && seams_.notify_workload_increase)
         seams_.notify_workload_increase(guest_session_, true, true, "idroid-resume");
-      seams_.report(guest_session_, reported_ns);
+      seams_.report(guest_session_, guest_reported_ns);
     }
     note(now, actual_ns, drawn);
   }
@@ -467,10 +491,9 @@ class FrameHint {
   // Eligible threads for an ADPF session: classifies each TID once per scan and excludes
   // ThreadKind::kLibrary background workers (shader compile pool, age timers).
   std::vector<ClassifiedThread> classify_eligible(const std::vector<int32_t>& source,
-                                                   const Thread* snapshot = nullptr) const {
+                                                   const Thread* snapshot, int32_t self) const {
     std::vector<ClassifiedThread> eligible;
     eligible.reserve(source.size());
-    const int32_t self = seams_.self();
     for (size_t i = 0; i < source.size(); ++i) {
       const int32_t tid = source[i];
       if (tid == self) {
@@ -554,10 +577,9 @@ class FrameHint {
     return sorted == tids_;
   }
 
-  void update_threads(int64_t now, std::vector<int32_t> all, const Thread* snapshot) {
+  void update_threads(int64_t now, std::vector<int32_t> all, const Thread* snapshot, int32_t self) {
     threads_at_ = now;
     if (all.empty()) return;
-    const int32_t self = seams_.self();
     const bool new_reporter = self != reporter_;
     reporter_ = self;
     if (all == all_) {
@@ -566,12 +588,12 @@ class FrameHint {
           !std::binary_search(all.begin(), all.end(), self)) return;
       // A different connection can report frames without changing the roster.
       // Retain the accepted size and old session if the hint service refuses.
-      auto classified = classify_eligible(all, snapshot);
+      auto classified = classify_eligible(all, snapshot, self);
       if (tids_.size() <= classified.size()) try_threads(preferred(classified), tids_.size());
       return;
     }
     all_ = std::move(all);
-    std::vector<ClassifiedThread> classified = classify_eligible(all_, snapshot);
+    std::vector<ClassifiedThread> classified = classify_eligible(all_, snapshot, self);
     if (classified.empty()) return;
     std::vector<int32_t> eligible = extract_tids(classified);
     if (matches_current_session(eligible)) return;
@@ -608,7 +630,7 @@ class FrameHint {
     auto fresh = seams_.threads();
     if (!fresh.empty() && fresh != all_) {
       all_ = std::move(fresh);
-      classified = classify_eligible(all_);
+      classified = classify_eligible(all_, nullptr, self);
       if (classified.empty()) return;
       eligible = extract_tids(classified);
       if (matches_current_session(eligible)) return;
@@ -793,6 +815,7 @@ class FrameHint {
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
   int64_t sparse_since_ = -1;
+  int steady_half_rate_ = 0;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;
   std::vector<int64_t> times_;

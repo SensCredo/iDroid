@@ -1163,6 +1163,59 @@ void test_report_work_duration2_with_gpu() {
   check(fake.wd_releases == 1, "FrameHint destructor releases AWorkDuration");
 }
 
+void test_guest_cadence_and_async_reporter() {
+  Fake fake;
+  g = &fake;
+  fake.self = 999;  // simulates async rvg-frame-hint worker TID
+  fake.threads = {101, 200, 300};
+  fake.guests = {{500, "SpringBoard"}, {501, "backboardd"}};
+  fake.cap = 1;
+  fake.refuse_above = 1;
+  fake.now = 1000000000;
+  check(FrameHint::classify_comm("rvg-frame-hint") == FrameHint::ThreadKind::kLibrary,
+        "rvg-frame-hint is classified as kLibrary and excluded from ADPF");
+
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(500);
+  hint.add_guest(501, true);
+  // First frame reported from worker 999 on behalf of presenting thread 200 at explicit timestamp.
+  hint.report(2000000, 8333333, true, false, 0, 200, 1000000000);
+  check(fake.made.size() == 4 && fake.made[1] == std::vector<int32_t>({200}) &&
+            fake.made[3] == std::vector<int32_t>({501}),
+        "explicit reporter_tid prioritizes presenting thread over async worker TID");
+  check(fake.reports == std::vector<int64_t>({2000000, 2000000}),
+        "first frame reports raw actual_ns to both sessions");
+
+  // Active on-cadence 120 Hz frame (gap = 8.33 ms, actual = 2.0 ms): gpu-host reports 2.0 ms,
+  // while guest_session holds at effective_target (6.25 ms) instead of collapsing guest uclamp.
+  const int64_t period = 8333333;
+  const int64_t target = (period * 3) / 4;
+  hint.report(2000000, period, true, false, 0, 200, 1000000000 + period);
+  check(fake.reports.size() == 4 && fake.reports[2] == 2000000 && fake.reports[3] == target,
+        "on-cadence active frame holds guest_session at effective_target while session_ reports actual_ns");
+
+  // Missed 120 Hz refresh (gap = 16.67 ms, actual = 2.0 ms): guest_session gets boosted to 2x target.
+  hint.report(2000000, period, true, false, 0, 200, 1000000000 + period * 3);
+  check(fake.reports.size() == 6 && fake.reports[4] == 2000000 && fake.reports[5] == target * 2,
+        "missed high-refresh frame boosts guest_session up to 2x effective_target");
+
+  // Sustained steady 60 Hz playback on a 120 Hz screen (8+ consecutive ~16.67 ms gaps) backs off
+  // to raw actual_ns so steady 60 Hz video does not keep guest uclamp elevated.
+  int64_t ts = 1000000000 + period * 3;
+  for (int i = 0; i < 8; ++i) {
+    ts += period * 2;
+    hint.report(2000000, period, true, false, 0, 200, ts);
+  }
+  check(fake.reports.back() == 2000000,
+        "sustained steady half-rate playback backs off guest boost to raw actual_ns");
+
+  // Idle / sparse update (gap = 100 ms): neither session gets active guest boost.
+  ts += 100000000;
+  hint.report(2000000, period, true, false, 0, 200, ts);
+  check(fake.reports[fake.reports.size() - 2] == 2000000 && fake.reports.back() == 2000000,
+        "sparse 10 Hz idle update does not boost guest_session");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -1195,6 +1248,7 @@ int main() {
   test_no_hal_no_guest_session();
   test_driver_and_display_reader_classification();
   test_report_work_duration2_with_gpu();
+  test_guest_cadence_and_async_reporter();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
