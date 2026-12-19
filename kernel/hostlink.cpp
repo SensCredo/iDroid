@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "gpu.h"
 #include "sensors.h"
 #include "log.h"
 #include "panel_reader.h"
@@ -161,6 +162,7 @@ bool write_all(int fd, const void* p, size_t n) {
 void* touch_main(void* arg) {
   pthread_setname_np(pthread_self(), "panel-touch");
   setpriority(PRIO_PROCESS, 0, -8);
+  gpu::frame_thread_if_wired(gpu::kFrameRoleCompositor);
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
   PanelReader reader;

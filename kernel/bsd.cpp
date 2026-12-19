@@ -3880,14 +3880,43 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_workq_open: return Sys::ok();
     case B_workq_kernreturn: return threads::workq_kernreturn(c, a);
     case B_bsdthread_ctl: {
-      // (cmd, arg1, arg2, arg3): handle BSDTHREAD_CTL_QOS_MAX_PARALLELISM (0x800) so
-      // pthread_qos_max_parallelism / pthread_time_constraint_max_parallelism and
-      // os_workgroup_max_parallel_threads receive non-zero core counts matching XNU.
+      // (cmd, arg1, arg2, arg3): handle BSDTHREAD_CTL_QOS_MAX_PARALLELISM (0x800) and
+      // thread QoS updates (SET_QOS 0x10, SET_SELF 0x100) so user-interactive and background
+      // pthreads carry their XNU QoS onto host niceness and ADPF hints.
       if (a[0] == 0x800 /*BSDTHREAD_CTL_QOS_MAX_PARALLELISM*/) {
         if (a[3] != 0) return Sys::fail(d::EINVAL_);
         int n = cpu_topo::qos_max_parallelism(cpu_topo::info(), a[1], a[2]);
         if (n == -2) return Sys::fail(d::ENOTSUP_);
         return n < 0 ? Sys::fail(d::EINVAL_) : Sys::ok(static_cast<uint64_t>(n));
+      }
+      if (a[0] == 0x10 /*BSDTHREAD_CTL_SET_QOS*/) {
+        // arg1 = target Mach thread port, arg2 = user pointer to pthread_priority_t TSD slot.
+        if (a[2] && (a[2] & 3) == 0 && vm::range_in_guest(a[2], 4)) {
+          const uint32_t prio = *gp<uint32_t>(a[2]);
+          if (!(prio & 0x02000000u /*_PTHREAD_PRIORITY_EVENT_MANAGER_FLAG*/)) {
+            const uint32_t qos = threads::qos_class_from_pthread_priority(prio);
+            const uint32_t port = static_cast<uint32_t>(a[1]);
+            if (!port || (c.th && port == c.th->thread_port)) {
+              threads::qos_nice_apply(qos);
+              if (qos == 6) gpu::register_active_thread_if_wired(0);
+            } else if (const int32_t tid = thread_host_tid_port_if_wired(port); tid > 0) {
+              threads::qos_nice_apply_tid(tid, qos);
+              if (qos == 6) gpu::register_active_thread_if_wired(tid);
+            }
+          }
+        }
+        return Sys::ok();
+      }
+      if (a[0] == 0x100 /*BSDTHREAD_CTL_SET_SELF*/) {
+        // arg1 = pthread_priority_t, arg2 = voucher port, arg3 = _PTHREAD_SET_SELF_* flags.
+        const bool set_qos = (a[3] & 0x1ull /*_PTHREAD_SET_SELF_QOS_FLAG*/) ||
+                             (a[3] == 0 && (a[1] & 0x3f00ull));
+        if (set_qos && !(a[1] & 0x02000000ull /*_PTHREAD_PRIORITY_EVENT_MANAGER_FLAG*/)) {
+          const uint32_t qos = threads::qos_class_from_pthread_priority(a[1]);
+          threads::qos_nice_apply(qos);
+          if (qos == 6) gpu::register_active_thread_if_wired(0);
+        }
+        return Sys::ok();
       }
       return Sys::ok();
     }

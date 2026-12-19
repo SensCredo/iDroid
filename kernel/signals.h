@@ -146,6 +146,14 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 // sampled from the host thread; cpu_usage and sleep_time are currently zero placeholders
 // and THREAD_EXTENDED_INFO priorities are fixed timeshare defaults (31/31/63).
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
+// Resolves a Mach thread port of this process to its live Linux host TID, or 0 if not found/gone.
+int32_t thread_host_tid_port(uint32_t port);
+// Optional hook wired by signals.cpp (null in standalone host tests that link bsd.cpp without
+// signals.cpp).
+inline int32_t (*g_thread_host_tid_port_fn)(uint32_t port) = nullptr;
+inline int32_t thread_host_tid_port_if_wired(uint32_t port) {
+  return g_thread_host_tid_port_fn ? g_thread_host_tid_port_fn(port) : 0;
+}
 void set_dispatchqueue_offset(uint64_t off);
 bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd);
 // Where a system call returns to guest code: stops there while the thread is suspended.

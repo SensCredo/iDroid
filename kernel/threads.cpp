@@ -19,6 +19,7 @@
 
 #include "cpu_topo.h"
 #include "darwin.h"
+#include "gpu.h"
 #include "log.h"
 #include "signals.h"
 #include "vm.h"
@@ -40,14 +41,20 @@ int g_nice_floor = 0;          // lowest nice value permitted by RLIMIT_NICE (cl
 bool g_nice_usable = false;    // qos_nice_init found it may go back to g_base_nice
 thread_local int t_nice = INT_MIN;  // the target nice value set on this thread (INT_MIN: unset)
 
-void set_nice_delta(int delta) {
+void set_nice_delta_tid(int32_t tid, int delta) {
   if (!g_nice_usable) return;
   int target = g_base_nice + delta;
   if (target < g_nice_floor) target = g_nice_floor;
   if (target > 19) target = 19;
-  if (target == t_nice) return;
-  if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), target) == 0) t_nice = target;
+  const int32_t self = static_cast<int32_t>(syscall(SYS_gettid));
+  if (tid <= 0 || tid == self) {
+    if (target == t_nice) return;
+    if (setpriority(PRIO_PROCESS, static_cast<id_t>(self), target) == 0) t_nice = target;
+    return;
+  }
+  setpriority(PRIO_PROCESS, static_cast<id_t>(tid), target);
 }
+void set_nice_delta(int delta) { set_nice_delta_tid(0, delta); }
 // Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
 // on, which nothing here does, so a screen thread waiting on background work still gets it
 // done at a third of a processor's share under full load, not a tenth. Negative deltas keep
@@ -56,24 +63,36 @@ void set_nice_delta(int delta) {
 constexpr int kNiceCompositor = -6, kNiceUserInteractive = -4, kNiceUserInitiated = -2;
 constexpr int kNiceUtility = 2, kNiceBackground = 6;
 
-void qos_nice_apply_impl(uint32_t qos) {
-  int delta = 0;
-  if (qos == 1 || qos == 2) delta = kNiceBackground;
-  else if (qos == 3) delta = kNiceUtility;
-  else if (qos == 5) delta = kNiceUserInitiated;
-  else if (qos == 6) delta = kNiceUserInteractive;
-  set_nice_delta(delta);
+int qos_delta(uint32_t qos) {
+  if (qos == 1 || qos == 2) return kNiceBackground;
+  if (qos == 3) return kNiceUtility;
+  if (qos == 5) return kNiceUserInitiated;
+  if (qos == 6) return kNiceUserInteractive;
+  return 0;
 }
+
+void qos_nice_apply_impl(uint32_t qos) { set_nice_delta(qos_delta(qos)); }
 
 void qos_nice_compositor_impl() { set_nice_delta(kNiceCompositor); }
 
 void qos_nice_background_impl(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
+
+void qos_nice_apply_tid_impl(int32_t tid, uint32_t qos) { set_nice_delta_tid(tid, qos_delta(qos)); }
+
+void qos_nice_compositor_tid_impl(int32_t tid) { set_nice_delta_tid(tid, kNiceCompositor); }
+
+void qos_nice_background_tid_impl(int32_t tid, bool background) {
+  set_nice_delta_tid(tid, background ? kNiceBackground : 0);
+}
 }  // namespace
 
 void qos_nice_init() {
   g_qos_nice_apply_fn = nullptr;
   g_qos_nice_compositor_fn = nullptr;
   g_qos_nice_background_fn = nullptr;
+  g_qos_nice_apply_tid_fn = nullptr;
+  g_qos_nice_compositor_tid_fn = nullptr;
+  g_qos_nice_background_tid_fn = nullptr;
   errno = 0;
   const int base = getpriority(PRIO_PROCESS, 0);
   if (base == -1 && errno) return;
@@ -91,6 +110,9 @@ void qos_nice_init() {
     g_qos_nice_apply_fn = qos_nice_apply_impl;
     g_qos_nice_compositor_fn = qos_nice_compositor_impl;
     g_qos_nice_background_fn = qos_nice_background_impl;
+    g_qos_nice_apply_tid_fn = qos_nice_apply_tid_impl;
+    g_qos_nice_compositor_tid_fn = qos_nice_compositor_tid_impl;
+    g_qos_nice_background_tid_fn = qos_nice_background_tid_impl;
   } else if (g_qos_nice && !back) {
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);
@@ -112,6 +134,7 @@ struct Start {
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
   uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
+  uint32_t qos = 0;           // initial XNU thread QoS class (1..6, or 0 for default)
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
   bool whole_state = false;   // thread_create_running: starts at state, not regs
@@ -130,9 +153,12 @@ void* host_thread_main(void* arg) {
   th->thread_port_key = s.port_key;
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
-  // A thread made by a background worker has its niceness: a plain thread starts at the
-  // process's own (a worker's is set as it takes its work).
-  if (!s.worker) qos_nice_apply(0);
+  // A thread made by a background worker has its niceness: a plain thread starts at its
+  // requested QoS (or the process's own; a worker's is set as it takes its work).
+  if (!s.worker) {
+    qos_nice_apply(s.qos);
+    if (s.qos == 6) gpu::register_active_thread_if_wired(0);
+  }
   if (s.worker) {
     t_worker = s.worker;
     // A new workqueue thread: build its upcall here, where waiting is allowed.
@@ -339,7 +365,9 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
   *out = r;
   // (On the worker's own thread: its start, or its return for more work.) The manager
   // thread carries no QoS: the process's own niceness.
-  qos_nice_apply((flags & 0x00004000 /*PRIO_QOS*/) ? (flags & 0xfff) : 0);
+  const uint32_t qos = (flags & 0x00004000 /*PRIO_QOS*/) ? (flags & 0xfff) : 0;
+  qos_nice_apply(qos);
+  if (qos == 6) gpu::register_active_thread_if_wired(0);
   return true;
 }
 
@@ -704,9 +732,10 @@ int start(Start* s) {
 }
 }  // namespace
 
-int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
+int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t qos) {
   auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
   s->suspended = suspended;
+  s->qos = qos;
   return start(s);
 }
 
@@ -722,6 +751,9 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   uint32_t flags = static_cast<uint32_t>(a[4]);
   if (!(flags & 0x01000000)) return trap::Sys::fail(darwin::EINVAL_);  // PTHREAD_START_CUSTOM
   const bool suspended = flags & 0x20000000u;                          // PTHREAD_START_SUSPENDED
+  const uint32_t qos = (flags & 0x08000000u /*PTHREAD_START_QOSCLASS*/)
+                           ? qos_class_from_pthread_priority(flags)
+                           : 0u;
   flags &= ~0x20000000u;
   flags |= 0x10000000;                                                 // TSD_BASE_SET
   uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
@@ -737,7 +769,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x18 = a[3] + g_reg.tsd_offset;
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
-  if (int err = spawn(r, port, suspended)) {
+  if (int err = spawn(r, port, suspended, qos)) {
     ipc::kobject_destroy(port);
     ipc::port_deallocate(port);
     return trap::Sys::fail(darwin::err(err));

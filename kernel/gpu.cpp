@@ -30,6 +30,7 @@
 #include "path.h"
 #include "pidfd.h"
 #include "shm.h"
+#include "threads.h"
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -94,6 +95,30 @@ struct Record {
 };
 static_assert(sizeof(Record) == 48);
 constexpr uint32_t kRecordMagic = 0x56444749;
+
+// Per-process guest ADPF promotion state (reset on fork/exec).
+constexpr int kMaxActiveSecondaryThreads = 4;
+std::atomic<bool> g_compositor_process{false};
+std::atomic<bool> g_open_promoted{false};
+std::atomic<bool> g_has_open_context{false};
+std::atomic<int> g_wait_registered{0};
+std::atomic<int32_t> g_wait_tid{0};
+std::atomic<int> g_active_count{0};
+std::atomic<int32_t> g_active_tids[kMaxActiveSecondaryThreads]{};
+
+void reset_frame_promotion() {
+  g_compositor_process.store(false, std::memory_order_relaxed);
+  g_open_promoted.store(false, std::memory_order_relaxed);
+  g_has_open_context.store(false, std::memory_order_relaxed);
+  g_wait_registered.store(0, std::memory_order_relaxed);
+  g_wait_tid.store(0, std::memory_order_relaxed);
+  g_active_count.store(0, std::memory_order_relaxed);
+  for (auto& slot : g_active_tids) slot.store(0, std::memory_order_relaxed);
+}
+
+void frame_thread_tid_impl(int32_t tid, uint32_t role);
+void register_active_thread_impl(int32_t tid);
+void mark_compositor_impl();
 
 // Set before the first fork, and so the same in every process.
 bool g_present = false;
@@ -593,6 +618,22 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       g_blocks.erase(it);
     }
   }
+  if (selector == kRgfxSelWaitCompletions) {
+    static thread_local int wait_boost_pid = 0;
+    const int pid = getpid();
+    if (wait_boost_pid != pid) {
+      wait_boost_pid = pid;
+      threads::qos_nice_apply(6);
+      const int32_t self_tid = static_cast<int32_t>(syscall(SYS_gettid));
+      int32_t expected = 0;
+      g_wait_tid.compare_exchange_strong(expected, self_tid, std::memory_order_relaxed);
+      if (g_wait_registered.fetch_add(1, std::memory_order_relaxed) < 2) {
+        frame_thread_tid_impl(self_tid, g_compositor_process.load(std::memory_order_relaxed)
+                                            ? kFrameRoleCompositor
+                                            : kFrameRoleActive);
+      }
+    }
+  }
   uint32_t generation = 0;
   int fd = take_connection(&generation, require_open);
   if (fd == -2) return kIOReturnNotOpen;
@@ -618,28 +659,39 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   if (struct_out.size() > struct_out_max) struct_out.resize(struct_out_max);
   if (rp.result != 0) return rp.result;
   if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
-  std::lock_guard<std::mutex> hold(g_lock);
-  if (generation != g_generation) return kIOReturnNotOpen;
-  if (selector == kRgfxSelOpenContext) {
-    // The window: the region's size of this process's addresses, nothing of it mapped yet.
-    if (!g_window) g_window = vm::allocate(g_record.region_size);
-    if (!g_window) return kIOReturnNoMemory;
-    if (out.size() > 4) {
-      out[3] = g_window;
-      out[4] = g_record.region_size;
+  bool promote_main = false;
+  {
+    std::lock_guard<std::mutex> hold(g_lock);
+    if (generation != g_generation) return kIOReturnNotOpen;
+    if (selector == kRgfxSelOpenContext) {
+      // The window: the region's size of this process's addresses, nothing of it mapped yet.
+      if (!g_window) g_window = vm::allocate(g_record.region_size);
+      if (!g_window) return kIOReturnNoMemory;
+      if (out.size() > 4) {
+        out[3] = g_window;
+        out[4] = g_record.region_size;
+      }
+      g_has_open_context.store(true, std::memory_order_relaxed);
+      promote_main = !g_open_promoted.exchange(true, std::memory_order_relaxed);
+    }
+    if (rp.map_size != 0) {
+      if (!g_window || rp.map_offset > g_record.region_size ||
+          rp.map_size > g_record.region_size - rp.map_offset ||
+          mmap(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, PROT_READ | PROT_WRITE,
+               MAP_SHARED | MAP_FIXED, g_region_fd, static_cast<off_t>(rp.map_offset)) == MAP_FAILED) {
+        logf("ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",
+             (unsigned long long)rp.map_offset, (unsigned long long)rp.map_size, errno);
+        return kIOReturnNoMemory;
+      }
+      g_blocks[rp.map_offset] = rp.map_size;
+      memobj::bump_maps_gen();
     }
   }
-  if (rp.map_size != 0) {
-    if (!g_window || rp.map_offset > g_record.region_size ||
-        rp.map_size > g_record.region_size - rp.map_offset ||
-        mmap(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, PROT_READ | PROT_WRITE,
-             MAP_SHARED | MAP_FIXED, g_region_fd, static_cast<off_t>(rp.map_offset)) == MAP_FAILED) {
-      logf("ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",
-           (unsigned long long)rp.map_offset, (unsigned long long)rp.map_size, errno);
-      return kIOReturnNoMemory;
-    }
-    g_blocks[rp.map_offset] = rp.map_size;
-    memobj::bump_maps_gen();
+  if (promote_main) {
+    const uint32_t role = g_compositor_process.load(std::memory_order_relaxed)
+                              ? kFrameRoleCompositor
+                              : kFrameRoleActive;
+    frame_thread_tid_impl(getpid(), role);
   }
   return 0;
 }
@@ -698,7 +750,12 @@ bool use_host(const char* socket_path) {
     logf("ikernel: --gpu %s: the host gave no device", socket_path);
     g_host.clear();
   }
-  if (ok) g_gone = shm::make<GonePorts>();
+  if (ok) {
+    g_gone = shm::make<GonePorts>();
+    g_frame_thread_tid_fn = frame_thread_tid_impl;
+    g_register_active_thread_fn = register_active_thread_impl;
+    g_mark_compositor_fn = mark_compositor_impl;
+  }
   return ok;
 }
 
@@ -816,6 +873,7 @@ void reset() {
   std::lock_guard<std::mutex> hold(g_lock);
   g_opens = 0;
   g_window = 0;  // vm::reset dropped it
+  reset_frame_promotion();
   if (!g_host.empty()) {
     end_client();
     return;
@@ -869,6 +927,7 @@ void reset_after_fork() {
   if (g_window) vm::release(g_window, g_record.region_size);
   g_window = 0;
   g_opens = 0;
+  reset_frame_promotion();
 }
 
 int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
@@ -1071,14 +1130,51 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
   return gpulink::swap_reply(result == 0, out);
 }
 
-void frame_thread(bool compositor) {
+namespace {
+void frame_thread_tid_impl(int32_t tid, uint32_t role) {
   if (g_host.empty()) return;
+  if (tid <= 0) tid = static_cast<int32_t>(syscall(SYS_gettid));
   // A connection of its own: the display's is the swap thread's alone, and this is asked once
   // a thread.
   const int fd = dial();
   if (fd < 0) return;
-  plain_call(fd, gpulink::kFrameThread, {static_cast<uint64_t>(syscall(SYS_gettid)), compositor ? 1ull : 0ull});
+  plain_call(fd, gpulink::kFrameThread,
+             {static_cast<uint64_t>(tid), static_cast<uint64_t>(role)});
   ::close(fd);
+}
+
+void register_active_thread_impl(int32_t tid) {
+  if (g_host.empty()) return;
+  const bool comp = g_compositor_process.load(std::memory_order_relaxed);
+  if (!comp && !g_has_open_context.load(std::memory_order_relaxed)) return;
+  if (g_active_count.load(std::memory_order_relaxed) >= kMaxActiveSecondaryThreads) return;
+  if (tid <= 0) tid = static_cast<int32_t>(syscall(SYS_gettid));
+  if (tid == getpid()) return;  // main thread is already promoted on OpenContext
+  for (int i = 0; i < kMaxActiveSecondaryThreads; ++i) {
+    int32_t cur = g_active_tids[i].load(std::memory_order_relaxed);
+    if (cur == tid) return;
+    if (cur == 0 && g_active_tids[i].compare_exchange_strong(cur, tid, std::memory_order_relaxed)) {
+      g_active_count.fetch_add(1, std::memory_order_relaxed);
+      frame_thread_tid_impl(tid, comp ? kFrameRoleCompositor : kFrameRoleActive);
+      return;
+    }
+    if (cur == tid) return;
+  }
+}
+
+void mark_compositor_impl() {
+  if (g_compositor_process.exchange(true, std::memory_order_relaxed)) return;
+  const int32_t wtid = g_wait_tid.load(std::memory_order_relaxed);
+  if (wtid > 0) frame_thread_tid_impl(wtid, kFrameRoleCompositor);
+  for (int i = 0; i < kMaxActiveSecondaryThreads; ++i) {
+    const int32_t tid = g_active_tids[i].load(std::memory_order_relaxed);
+    if (tid > 0) frame_thread_tid_impl(tid, kFrameRoleCompositor);
+  }
+}
+}  // namespace
+
+void frame_thread(bool compositor) {
+  frame_thread_tid_impl(0, compositor ? kFrameRoleCompositor : kFrameRoleApp);
 }
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,

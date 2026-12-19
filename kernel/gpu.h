@@ -115,10 +115,37 @@ using Shown = gpulink::Shown;
 // is gone), -2 where the host tells of no swap (it has no display of its own, or is from before
 // kShown).
 int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback);
+// Role values carried by kFrameThread's second scalar:
+//   kFrameRoleApp (0): app main thread registered at launch
+//   kFrameRoleCompositor (1): display compositor thread (always kept first)
+//   kFrameRoleActive (2): active GPU / real-time / interactive app thread
+inline constexpr uint32_t kFrameRoleApp = 0;
+inline constexpr uint32_t kFrameRoleCompositor = 1;
+inline constexpr uint32_t kFrameRoleActive = 2;
+
 // The calling thread carries iOS's frames (the compositor's render thread, `compositor`, or
 // an app's main thread): the host gives it the frame's performance hint (kernel/gpu_link.h's
 // kFrameThread). Nothing where there is no host.
 void frame_thread(bool compositor = false);
+
+// Optional hooks installed by gpu::use_host() (null in standalone host unit tests that do not
+// link gpu.cpp or when no GPU host is connected).
+inline void (*g_frame_thread_tid_fn)(int32_t tid, uint32_t role) = nullptr;
+inline void (*g_register_active_thread_fn)(int32_t tid) = nullptr;
+inline void (*g_mark_compositor_fn)() = nullptr;
+
+inline void frame_thread_if_wired(uint32_t role) {
+  if (__builtin_expect(g_frame_thread_tid_fn != nullptr, 0)) g_frame_thread_tid_fn(0, role);
+}
+// Registers up to a bounded set of secondary active/real-time threads per GPU-active process
+// into the guest ADPF session (deduplicated per TID; no-op when process has no open GPU context).
+inline void register_active_thread_if_wired(int32_t tid = 0) {
+  if (__builtin_expect(g_register_active_thread_fn != nullptr, 0)) g_register_active_thread_fn(tid);
+}
+// Marks the current process as the display compositor (called on first SwapEnd).
+inline void mark_compositor_if_wired() {
+  if (__builtin_expect(g_mark_compositor_fn != nullptr, 0)) g_mark_compositor_fn();
+}
 
 // The single-layer case with no outstanding release from the previous swap. `swap` and
 // `not_before_ns` as present_surface's.

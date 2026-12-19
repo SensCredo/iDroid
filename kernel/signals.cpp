@@ -845,6 +845,25 @@ void set_dispatchqueue_offset(uint64_t off) {
   __atomic_store_n(&g_dispatchqueue_offset, off, __ATOMIC_RELAXED);
 }
 
+int32_t thread_host_tid_port(uint32_t port) {
+  if (!port) return 0;
+  ThreadHost* th = (g_tls_th &&
+                    __atomic_load_n(&g_tls_th->thread_port, __ATOMIC_ACQUIRE) == port)
+                       ? g_tls_th
+                       : live_find(port);
+  if (!th) return 0;
+  const int32_t host_tid = th->host_tid;
+  if (host_tid <= 0) return 0;
+  if (th != g_tls_th && thread_gone(host_tid)) return 0;
+  return host_tid;
+}
+
+namespace {
+struct ThreadHostTidHookInit {
+  ThreadHostTidHookInit() { g_thread_host_tid_port_fn = thread_host_tid_port; }
+} g_thread_host_tid_hook_init;
+}  // namespace
+
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
   if (!out || !count) return 4;
   ThreadHost* th = (port && g_tls_th &&

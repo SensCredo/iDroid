@@ -2286,6 +2286,9 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_
 
 // The swaps the host's screen has shown, each to its report, for as long as the process lives.
 void* carry_frame_info(void*) {
+  pthread_setname_np(pthread_self(), "frame-info");
+  setpriority(PRIO_PROCESS, 0, -6);
+  gpu::frame_thread(true);
   int link = -1;
   unsigned feedback = g_frame_pace ? gpulink::kTransit : 0;
   if (g_frame_pace && g_adaptive_phase && g_glass_lead_us < 0) feedback |= gpulink::kTimeline;
@@ -2643,6 +2646,7 @@ void* show_swaps(void*) {
   // can run on a guest worker that will later take unrelated work.
   pthread_setname_np(pthread_self(), "display-swap");
   setpriority(PRIO_PROCESS, 0, -8);
+  gpu::frame_thread(true);
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
   for (;;) {
@@ -5512,6 +5516,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (!frame_thread) {
             frame_thread = true;
             gpu::frame_thread(true);
+            gpu::mark_compositor_if_wired();
             threads::qos_nice_compositor();
           }
           if (log_on(Log::kMissing)) {

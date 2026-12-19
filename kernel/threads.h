@@ -35,7 +35,8 @@ static_assert(sizeof(GuestState) == 68 * 4, "ARM_THREAD_STATE64_COUNT words");
 
 // Publishes a guest thread's port before returning, or returns a host pthread error.
 // `suspended`: the thread waits for thread_resume before it runs guest code (PTHREAD_START_SUSPENDED).
-int spawn(const GuestRegs& r, uint32_t thread_port, bool suspended = false);
+// `qos`: initial XNU thread QoS class (1..6, or 0 for default/unspecified).
+int spawn(const GuestRegs& r, uint32_t thread_port, bool suspended = false, uint32_t qos = 0);
 // thread_create_running: a thread of no pthread, starting at the state given (TSD base 0, as
 // XNU leaves TPIDRRO_EL0 of a thread it makes). Same contract as spawn.
 int spawn_state(const GuestState& st, uint32_t thread_port);
@@ -61,10 +62,19 @@ extern bool g_qos_nice;
 // main: the niceness the process started with, and whether it may go back to it.
 void qos_nice_init();
 // QoS niceness hooks (installed by qos_nice_init() in threads.cpp; null in standalone host
-// unit tests that link iokit/bsd/bsd_fs without threads.cpp, or when --no-qos-nice is set).
+// unit tests that link iokit/bsd/bsd_fs/mig/gpu without threads.cpp, or when --no-qos-nice is set).
 inline void (*g_qos_nice_apply_fn)(uint32_t) = nullptr;
 inline void (*g_qos_nice_compositor_fn)() = nullptr;
 inline void (*g_qos_nice_background_fn)(bool) = nullptr;
+inline void (*g_qos_nice_apply_tid_fn)(int32_t, uint32_t) = nullptr;
+inline void (*g_qos_nice_compositor_tid_fn)(int32_t) = nullptr;
+inline void (*g_qos_nice_background_tid_fn)(int32_t, bool) = nullptr;
+// Extracts XNU thread QoS class (1 maintenance .. 6 user interactive, 0 unspecified) from a
+// pthread_priority_t (or bsdthread_create flags when PTHREAD_START_QOSCLASS is set).
+inline uint32_t qos_class_from_pthread_priority(uint64_t prio) {
+  const uint32_t bits = static_cast<uint32_t>((prio >> 8) & 0x3fu);
+  return bits ? static_cast<uint32_t>(32 - __builtin_clz(bits)) : 0u;
+}
 // The calling thread's niceness for XNU thread QoS `qos` (1 maintenance .. 6 user
 // interactive; 0: none, the process's own).
 inline void qos_nice_apply(uint32_t qos) {
@@ -77,6 +87,17 @@ inline void qos_nice_compositor() {
 // The calling thread is background (setpriority PRIO_DARWIN_THREAD, PRIO_DARWIN_BG) or not.
 inline void qos_nice_background(bool background) {
   if (__builtin_expect(g_qos_nice_background_fn != nullptr, 1)) g_qos_nice_background_fn(background);
+}
+// Target-TID variants for cross-thread QoS / policy updates (bsdthread_ctl, thread_policy_set).
+inline void qos_nice_apply_tid(int32_t tid, uint32_t qos) {
+  if (__builtin_expect(g_qos_nice_apply_tid_fn != nullptr, 1)) g_qos_nice_apply_tid_fn(tid, qos);
+}
+inline void qos_nice_compositor_tid(int32_t tid) {
+  if (__builtin_expect(g_qos_nice_compositor_tid_fn != nullptr, 1)) g_qos_nice_compositor_tid_fn(tid);
+}
+inline void qos_nice_background_tid(int32_t tid, bool background) {
+  if (__builtin_expect(g_qos_nice_background_tid_fn != nullptr, 1))
+    g_qos_nice_background_tid_fn(tid, background);
 }
 
 // The workqueue kqueue has deliverable events: make sure a worker will collect them.

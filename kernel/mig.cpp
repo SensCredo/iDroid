@@ -16,6 +16,7 @@
 #include <cstring>
 #include <vector>
 
+#include "gpu.h"
 #include "identity.h"
 #include "log.h"
 #include "maps_reader.h"
@@ -1838,13 +1839,43 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(KERN_SUCCESS);
       return 0;
     }
+    case gen::MIG_thread_policy_set: {
+      // (flavor, count, policy_info[count]) -> KERN_SUCCESS.
+      // Forward time-constraint, QoS, background, and timeshare hints to host niceness and
+      // guest ADPF session registration for threads belonging to this process.
+      if (kind == Kobj::kThread && !(rq.bits & MACH_MSGH_BITS_COMPLEX) && rq.data_size >= 8) {
+        const uint32_t flavor = arg<uint32_t>(rq, 0), cnt = arg<uint32_t>(rq, 4);
+        if (cnt <= 16 && rq.data_size == 8 + 4 * cnt) {
+          const int32_t tid = thread_host_tid_port(rq.remote);
+          if (tid > 0) {
+            if (flavor == 2 || flavor == 10) {
+              // THREAD_TIME_CONSTRAINT(_WITH_PRIORITY)_POLICY: real-time display/render thread.
+              threads::qos_nice_compositor_tid(tid);
+              gpu::register_active_thread_if_wired(tid);
+            } else if (flavor == 9 && cnt >= 1) {
+              // THREAD_QOS_POLICY: word 0 is qos_tier (0..6).
+              const uint32_t qos = arg<uint32_t>(rq, 8);
+              threads::qos_nice_apply_tid(tid, qos);
+              if (qos == 6) gpu::register_active_thread_if_wired(tid);
+            } else if (flavor == 5 && cnt >= 1) {
+              // THREAD_BACKGROUND_POLICY: non-zero priority enters background tier.
+              threads::qos_nice_background_tid(tid, arg<uint32_t>(rq, 8) != 0);
+            } else if (flavor == 1 && cnt >= 1 && arg<uint32_t>(rq, 8) == 1) {
+              // THREAD_EXTENDED_POLICY(timeshare=1): restore default scheduling tier.
+              threads::qos_nice_apply_tid(tid, 0);
+            }
+          }
+        }
+      }
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    }
     default:
       break;
   }
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
-    case gen::MIG_thread_policy_set:
     case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:
     case gen::MIG_thread_wire:
