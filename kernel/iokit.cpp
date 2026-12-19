@@ -53,6 +53,7 @@
 #include "scaler.h"
 #include "shm.h"
 #include "signals.h"
+#include "threads.h"
 #include "trap.h"
 #include "vm.h"
 #include "wifi.h"
@@ -5511,6 +5512,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (!frame_thread) {
             frame_thread = true;
             gpu::frame_thread(true);
+            threads::qos_nice_compositor();
           }
           if (log_on(Log::kMissing)) {
             // The whole state, as non-zero 32-bit words (to learn its layout).

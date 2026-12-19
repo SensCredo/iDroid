@@ -36,12 +36,17 @@ int g_fail_worker_create_count = 0;
 
 namespace {
 int g_base_nice = 0;           // the process's niceness at its start (inherited by forks)
+int g_nice_floor = 0;          // lowest nice value permitted by RLIMIT_NICE (clamped <= g_base_nice)
 bool g_nice_usable = false;    // qos_nice_init found it may go back to g_base_nice
-thread_local int t_nice = INT_MIN;  // the delta this thread has (INT_MIN: not set here)
+thread_local int t_nice = INT_MIN;  // the target nice value set on this thread (INT_MIN: unset)
 
 void set_nice_delta(int delta) {
-  if (!g_nice_usable || delta == t_nice) return;
-  if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), g_base_nice + delta) == 0) t_nice = delta;
+  if (!g_nice_usable) return;
+  int target = g_base_nice + delta;
+  if (target < g_nice_floor) target = g_nice_floor;
+  if (target > 19) target = 19;
+  if (target == t_nice) return;
+  if (setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), target) == 0) t_nice = target;
 }
 }  // namespace
 
@@ -49,11 +54,15 @@ void qos_nice_init() {
   errno = 0;
   const int base = getpriority(PRIO_PROCESS, 0);
   if (base == -1 && errno) return;
-  // Going back up to the base takes RLIMIT_NICE (Android's init gives every process 40).
+  // Going back up to the base (or raising interactive threads above it) takes RLIMIT_NICE
+  // (Android's init gives every process 40, permitting nice values down to -20).
   struct rlimit rl = {};
   if (getrlimit(RLIMIT_NICE, &rl) != 0) return;
-  const bool back = rl.rlim_cur == RLIM_INFINITY || 20 - static_cast<long>(rl.rlim_cur) <= base;
+  const int floor = rl.rlim_cur == RLIM_INFINITY ? -20
+      : (rl.rlim_cur >= 40 ? -20 : (rl.rlim_cur == 0 ? 20 : 20 - static_cast<int>(rl.rlim_cur)));
+  const bool back = floor <= base;
   g_base_nice = base;
+  g_nice_floor = floor < base ? floor : base;
   g_nice_usable = g_qos_nice && back;
   if (g_qos_nice && !back)
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
@@ -62,12 +71,22 @@ void qos_nice_init() {
 
 // Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
 // on, which nothing here does, so a screen thread waiting on background work still gets it
-// done at a third of a processor's share under full load, not a tenth.
-constexpr int kNiceBackground = 6, kNiceUtility = 2;
+// done at a third of a processor's share under full load, not a tenth. Negative deltas keep
+// compositor and interactive guest threads ahead of default daemons while remaining below
+// gpu-host and the display link (nice -8).
+constexpr int kNiceCompositor = -6, kNiceUserInteractive = -4, kNiceUserInitiated = -2;
+constexpr int kNiceUtility = 2, kNiceBackground = 6;
 
 void qos_nice_apply(uint32_t qos) {
-  set_nice_delta(qos == 1 || qos == 2 ? kNiceBackground : qos == 3 ? kNiceUtility : 0);
+  int delta = 0;
+  if (qos == 1 || qos == 2) delta = kNiceBackground;
+  else if (qos == 3) delta = kNiceUtility;
+  else if (qos == 5) delta = kNiceUserInitiated;
+  else if (qos == 6) delta = kNiceUserInteractive;
+  set_nice_delta(delta);
 }
+
+void qos_nice_compositor() { set_nice_delta(kNiceCompositor); }
 
 void qos_nice_background(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
 
