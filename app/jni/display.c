@@ -228,8 +228,10 @@ static void hint_init_for_tid(int32_t tid) {
 }
 
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
-// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
-// iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.
+// Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy with FIXED_SOURCE when
+// an explicit rate is active: iOS's compositor beats on a fixed clock (e.g. 60 or 120 Hz), so
+// SurfaceFlinger should choose an exact multiple rather than an intermediate category rate
+// (such as 90 Hz from Android 15/16's High category on a 120 Hz panel). Fall back to Android 11's call.
 static void set_rate(ASurfaceTransaction* t) {
   static void (*set_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
   static void (*set_compat)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
@@ -242,12 +244,15 @@ static void set_rate(ASurfaceTransaction* t) {
         dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
   }
   if (!g_layer || g_rate == g_rate_set) return;
+  const int8_t compat = g_rate >= 10.0f
+                            ? 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */
+                            : 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */;
   if (set_strategy) {
-    set_strategy(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
+    set_strategy(t, g_layer->control, g_rate, compat,
                  1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
     g_rate_set = g_rate;
   } else if (set_compat) {
-    set_compat(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
+    set_compat(t, g_layer->control, g_rate, compat);
     g_rate_set = g_rate;
   }
 }

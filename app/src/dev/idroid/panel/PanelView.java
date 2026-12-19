@@ -1763,11 +1763,29 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
             float rate = best.getRefreshRate();
-            if (attrs.preferredDisplayModeId == best.getModeId() && attrs.preferredRefreshRate == rate) return;
+            boolean changed = attrs.preferredDisplayModeId != best.getModeId()
+                    || attrs.preferredRefreshRate != rate;
+            if (Build.VERSION.SDK_INT >= 35) {
+                changed |= applyFrameRateApi35(attrs, rate);
+            }
+            if (!changed) return;
             attrs.preferredDisplayModeId = best.getModeId();
             attrs.preferredRefreshRate = rate;
             window.setAttributes(attrs);
         });
+    }
+
+    /**
+     * Opts out of Android 15+'s automatic power-savings frame rate balancer and votes the exact
+     * refresh rate on this view so OEMs whose High category caps below the guest's beat (such as
+     * 90 Hz on a 120 Hz screen) or ignore legacy preferredRefreshRate still match the guest's clock.
+     */
+    @android.annotation.TargetApi(35)
+    private boolean applyFrameRateApi35(WindowManager.LayoutParams attrs, float rate) {
+        if (getRequestedFrameRate() != rate) setRequestedFrameRate(rate);
+        if (!attrs.isFrameRatePowerSavingsBalanced()) return false;
+        attrs.setFrameRatePowerSavingsBalanced(false);
+        return true;
     }
 
     // A disconnect can race the reader's postDelayed, or the view can detach before
