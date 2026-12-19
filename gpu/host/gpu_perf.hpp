@@ -314,7 +314,7 @@ class GpuPerf {
       } else {
         boosted_.erase(t.tid);
         managed_affinity_.erase(t.tid);
-        if (is_compile_thread(t.comm)) {
+        if (is_background_thread(t.comm)) {
           auto it = background_.find(t.tid);
           if (it != background_.end() && it->second == t.comm) continue;
           if (seams_.set_nice(t.tid, kCompileNice) == 0) {
@@ -384,6 +384,13 @@ class GpuPerf {
   // workers (control, ring, queue, lane, surface) before their `rvg-*` rename and stays untouched.
   static bool is_compile_thread(const std::string& comm) {
     return comm.compare(0, 12, "rvg-compile-") == 0;
+  }
+
+  // Whether `comm` is an off-critical-path background worker (shader compile pool or async
+  // metal2vulkan object reaper / pipeline cache writer) that should stay unpinned at nice +4.
+  static bool is_background_thread(const std::string& comm) {
+    return is_compile_thread(comm) ||
+           (comm.compare(0, 10, "m2v-reaper") == 0 && (comm.size() == 10 || comm[10] == '\n'));
   }
 
   const GpuPlan& plan() const { return plan_; }

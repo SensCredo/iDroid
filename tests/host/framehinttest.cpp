@@ -1010,11 +1010,13 @@ void test_driver_and_display_reader_classification() {
        {"mali-event-hand", "mali-event-hand\n", "ImageReader-117", "ImageReader-117\n"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
   }
-  for (const char* comm : {"rvg-event-waits", "rvg-event-waits\n", "rvg-compile-0"}) {
+  for (const char* comm : {"rvg-event-waits", "rvg-event-waits\n", "rvg-compile-0",
+                           "m2v-reaper", "m2v-reaper\n"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
   }
   for (const char* comm :
-       {"ImageReader", "mali-event", "mali-utility-wo", "mali-mem-purge", "mali-cmar-backe"}) {
+       {"ImageReader", "mali-event", "mali-utility-wo", "mali-mem-purge", "mali-cmar-backe",
+        "m2v-blocks"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kHost, comm);
   }
 

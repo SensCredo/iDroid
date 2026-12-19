@@ -146,7 +146,8 @@ class FrameHint {
         strncmp(comm, "rvg-surfaces-", 13) == 0 || strncmp(comm, "ImageReader-", 12) == 0 ||
         strncmp(comm, "mali-event-hand", 15) == 0)
       return ThreadKind::kVgpu;
-    if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
+    if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0 ||
+        matches_worker("m2v-reaper", 10))
       return ThreadKind::kLibrary;
     return ThreadKind::kHost;
   }

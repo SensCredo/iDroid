@@ -550,10 +550,16 @@ void test_frame_thread_names() {
     check(GpuPerf::is_frame_thread(comm), comm);
   }
   for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-event-waits",
-                           "rvg-queuer", "rvg-helpers"}) {
+                           "rvg-queuer", "rvg-helpers", "m2v-reaper", "m2v-reaper\n"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
     check(!GpuPerf::is_frame_thread(comm), comm);
   }
+  check(GpuPerf::is_background_thread("rvg-compile-0") &&
+            GpuPerf::is_background_thread("m2v-reaper") &&
+            GpuPerf::is_background_thread("m2v-reaper\n") &&
+            !GpuPerf::is_background_thread("m2v-blocks") &&
+            !GpuPerf::is_background_thread("m2v-submit"),
+        "compile pool and m2v-reaper are background workers; m2v-blocks and m2v-submit are not");
   for (const char* comm : {"mali-utility-wo", "mali-mem-purge", "mali-cmar-backe", "ImageReader"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kHost, comm);
     check(!GpuPerf::is_frame_thread(comm), comm);
@@ -1279,7 +1285,8 @@ void test_dimensity9500_mt6993_plan_and_hotplug() {
   // 1x C1-Ultra @ 4.21 GHz.
   fake.policies = {{2700000, {0, 1, 2, 3}}, {3500000, {4, 5, 6}}, {4210000, {7}}};
   fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
-  fake.threads = {{401, "display-link-rx"}, {402, "m2v-submit"}, {403, "rvg-compile-0"}};
+  fake.threads = {{401, "display-link-rx"}, {402, "m2v-submit"}, {403, "rvg-compile-0"},
+                  {404, "m2v-reaper"}};
   GpuPerf perf(seam_say, test_seams());
   perf.init();
   check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
@@ -1307,6 +1314,10 @@ void test_dimensity9500_mt6993_plan_and_hotplug() {
   check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7" &&
             joined(fake.affinities[401]) == "4,5,6,7",
         "MT6993 recovers full 4-7 P-core affinity when prime core returns online");
+  check(fake.affinities.find(404) == fake.affinities.end() &&
+            std::find(fake.nices.begin(), fake.nices.end(),
+                      std::make_pair(404, GpuPerf::kCompileNice)) != fake.nices.end(),
+        "m2v-reaper is demoted to nice +4 without P-core pinning on MT6993");
 }
 
 }  // namespace
