@@ -35,7 +35,7 @@ app and links are structured, and where everything lives in the repository.
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
   framebuffer service that Core Animation's software renderer draws into; touch, buttons,
-  the ring/silent switch, the phone's accelerometer, gyroscope and magnetometer, and the
+  the ring/silent switch, the phone's accelerometer, gyroscope, magnetometer and light sensor, and the
   device motion and device orientation its motion coprocessor would report are HID event
   services. With GPU acceleration, Metal runs over Vulkan on the phone's GPU
   ([gpu/README.md](../gpu/README.md)). Speaker output is handled by iDroid's own driver
@@ -287,6 +287,22 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   held (from gravity, sent when it changes), from which `locationd` tells `backboardd` how
   to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
   registry has no motion services).
+- **Ambient light (`AmbientLight.java`).** The registry's `als` service (Apple's page 0xFF00,
+  usage 4, `ALSSensorType` 9) is a colour light sensor to CoreBrightness. While iOS wants its
+  samples, Android's light sensor gives the lux and, where the phone has one Android names
+  (Xiaomi's `xiaomi.sensor.front_cct_strm`, else `xiaomi.sensor.front_cct`), its colour sensor
+  the temperature; the light's xy
+  (the black body's line below 4000 K, the daylight locus above) and lux go over the panel link
+  as XYZ, and `ikernel` reports them as ambient light events in colour space 1. True Tone
+  follows them; without a colour sensor the light is taken for daylight and True Tone leaves
+  the screen as it is.
+- **Display colour (`ColorTransform.java`).** The matrix CoreBrightness gives the display
+  for Night Shift and True Tone (`IOMobileFramebufferSetMatrix`, the framebuffer client's
+  selector 55) goes to clients of the panel link that ask for it ('IDCO', then 'IDCX'), and the
+  app sets it as SurfaceFlinger's colour transform on the panel's SurfaceView, which the GPU's
+  layer inherits. Some hardware composers take a layer's colour transform without applying
+  it, so while the matrix is not neutral the layer has a 1 px rounded corner, which has
+  SurfaceFlinger compose it itself.
 - **Mac files (`IosFiles.java`).** Android's Files app and system file picker list **Mac Downloads**
   for an installed Mac. Open or save files there to work with the same files as Finder's
   **Downloads** folder, even when the Mac is off. Refresh or reopen a folder after changes

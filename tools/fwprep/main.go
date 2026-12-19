@@ -9,9 +9,10 @@
 //	fwprep registry DEVICETREE OUT.bin                       the IOKit registry (registry.go)
 //	fwprep registry -root DIR [DEVICETREE]                   the root's, again if an older fwprep
 //	                                                         made it (what the app runs at boot)
-//	fwprep data -root DIR -ikernel PATH [-lockscreen]        the Data volume's restore leftovers
+//	fwprep data -root DIR -ikernel PATH [-lockscreen] [-island-fill yes|no|keep]
+//	                                                         the Data volume's restore leftovers
 //	                                                         (data.go; scripts/prepare-data.sh)
-//	fwprep job -root DIR                                      iDroid's own daemons into launchd's
+//	fwprep job -root DIR [-packages] [-island-fill yes|no]   iDroid's own daemons into launchd's
 //	                                                         job cache (launchd.go)
 //	fwprep locale -root DIR [-locale L ...]                  Android's language, region,
 //	                                                         clock format, appearance (locale.go)
@@ -86,8 +87,8 @@ func usage() {
        fwprep camera ROOT PROVIDER CAPABILITIES.json
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
-       fwprep data -root DIR -ikernel PATH [-lockscreen]
-       fwprep job -root DIR [-packages]
+       fwprep data -root DIR -ikernel PATH [-lockscreen] [-island-fill yes|no|keep]
+       fwprep job -root DIR [-packages] [-island-fill yes|no]
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
        fwprep wifi -root DIR [-remove]
        fwprep sileo list

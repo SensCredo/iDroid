@@ -247,11 +247,6 @@
     <string name="stop_on_remove">إيقاف iOS عند السحب</string>
     <string name="stop_on_remove_detail">سحب iPhone بعيدًا من التطبيقات الحديثة في Android يُنهي هذه الجلسة. قد يضيع العمل غير المحفوظ. أما الانتقال إلى الشاشة الرئيسية فيُبقيه قيد التشغيل.</string>
     <string name="settings_pip_off">إرسال %1$s إلى الخلفية عند الانتقال إلى الشاشة الرئيسية في Android</string>
-    <string name="settings_island">القطع العلوي</string>
-    <string name="settings_island_off">متوقف</string>
-    <string name="settings_island_island">Dynamic Island</string>
-    <string name="settings_island_notch">النتوء</string>
-    <string name="settings_island_note">شكلي فقط: يرسم نتوءًا أو Dynamic Island فوق اللوحة. لا تتغير المناطق الآمنة في النظام الضيف ولا تفاعلات Dynamic Island.</string>
     <string name="settings_watch_charger">الساعة على شاحنها</string>
     <string name="settings_watch_charger_on">تُشحن مع هذا الهاتف، وتعرض وضع «منضدة السرير» عند تركها</string>
     <string name="settings_watch_charger_off">على المعصم، تعمل ببطاريتها</string>

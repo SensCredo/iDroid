@@ -246,11 +246,6 @@
     <string name="stop_on_remove">Shut down iOS on swipe</string>
     <string name="stop_on_remove_detail">Swiping the iPhone away from Android Recents ends this session. Unsaved work may be lost. Going Home keeps it running.</string>
     <string name="settings_pip_off">Send the %1$s to the background when you go Home on Android</string>
-    <string name="settings_island">Top cutout</string>
-    <string name="settings_island_off">Off</string>
-    <string name="settings_island_island">Dynamic Island</string>
-    <string name="settings_island_notch">Notch</string>
-    <string name="settings_island_note">Cosmetic only: draws a notch or Dynamic Island over the panel. The guest\'s safe areas and island interactions are unchanged.</string>
     <string name="settings_watch_charger">Watch on its charger</string>
     <string name="settings_watch_charger_on">Charges with this phone, and shows Nightstand mode when left alone</string>
     <string name="settings_watch_charger_off">On the wrist, running on its battery</string>

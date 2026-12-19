@@ -208,6 +208,8 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 		{name: "version 4 without a retained tree", stamp: "4\n", hasBattery: true, motion: []string{"accel", "gyro", "compass"}},
 		{name: "version 7 without a retained tree", stamp: "7\n", hasBattery: true,
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
+		{name: "version 13 without a retained tree", stamp: "13\n", hasBattery: true,
+			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
 		{name: "version 6 without a retained tree", stamp: "6\n", hasBattery: true,
 			motion: []string{"accel", "gyro", "compass", "devicemotion", "orientation"}},
 		{name: "version 7 without gamepad keys", stamp: "7\n", hasBattery: true},
@@ -225,7 +227,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			legacy := buildRegistry(dt, false)
 			platform := legacy.children[0]
 			// Registries before version 4 have no motion sensors, version 4 no device motion
-			// or orientation.
+			// or orientation, and none before version 14 an ambient light sensor.
 			kept := platform.children[:0]
 			for _, service := range platform.children {
 				if service.name == "mouse" || (service.name == "gamepad" && tc.stamp != "7\n") {
@@ -235,6 +237,9 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 					service.props.set("Keyboard", vDict{})
 				}
 				motion := slices.ContainsFunc(motionServices(&ids{}), func(m *regNode) bool { return m.name == service.name })
+				if service.name == "als" {
+					continue
+				}
 				if !motion || slices.Contains(tc.motion, service.name) {
 					kept = append(kept, service)
 				}
@@ -318,7 +323,7 @@ func TestMigrateLegacyBatteryRegistry(t *testing.T) {
 			if found != 1 {
 				t.Fatalf("found %d battery services", found)
 			}
-			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "orientation", "mouse", "gamepad", "keyboard"} {
+			for _, name := range []string{"accel", "gyro", "compass", "devicemotion", "orientation", "mouse", "gamepad", "keyboard", "als"} {
 				if motion[vStr(name)] != 1 {
 					t.Fatalf("found %d %s services", motion[vStr(name)], name)
 				}

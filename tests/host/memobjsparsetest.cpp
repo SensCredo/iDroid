@@ -167,7 +167,7 @@ int main(int argc, char**) {
       uint32_t port = 0;
       if (entry) {
         if (memobj::make_entry(&size, src, PROT_READ | PROT_WRITE | 0x200000u, 0, &port) ||
-            ipc::kobject_of(port, &id) != mig::Kobj::kMemEntry ||
+            entry_of(port, &id) != mig::Kobj::kMemEntry ||
             memobj::map_entry(id, &mapped, len, 0, 0, 0, true,
                               PROT_READ | PROT_WRITE))
           fatal("make sparse VM_COPY snapshot");
@@ -249,7 +249,7 @@ int main(int argc, char**) {
       pagemap_fd = -1;
       pagemap_calls = 0;
       if (memobj::make_entry(&size, src, PROT_READ | PROT_WRITE | 0x200000u, 0, &port) ||
-          ipc::kobject_of(port, &id) != mig::Kobj::kMemEntry ||
+          entry_of(port, &id) != mig::Kobj::kMemEntry ||
           memobj::map_entry(id, &mapped, len, 0, 0, 0, true, PROT_READ | PROT_WRITE))
         fatal("capture snapshot classification control");
       pagemap_fd = -1;

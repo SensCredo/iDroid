@@ -158,7 +158,7 @@ func migrateRegistry(dir string) error {
 		if !battery {
 			services = append(services, nodeValue(batteryService(next)))
 		}
-		for _, n := range append(motionServices(&ids{}), ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{})) {
+		for _, n := range append(motionServices(&ids{}), ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{}), lightService(&ids{})) {
 			if !names[vStr(n.name)] {
 				n.id = next.take()
 				services = append(services, nodeValue(n))

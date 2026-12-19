@@ -3370,6 +3370,14 @@ int main(int argc, char** argv) {
     check(ipc::port_extract_right(next, cpid, nr, 16, &out, &disp) == 16 &&
               ipc::port_get_refs(next, nr, 1, &refs) == 0 && refs == 1,
           "xtask: extraction with the ended child's pid takes nothing from the slot's new task");
+    {
+      uint32_t seqno = 0, size = 0, cnt = 68;
+      int32_t id = 0;
+      uint8_t trailer[68];
+      check(ipc::port_peek(next, cpid, nr, 0, &seqno, &size, &id, trailer, &cnt) == 16 &&
+                ipc::port_peek(next, npid, nr, 0, &seqno, &size, &id, trailer, &cnt) == 5,
+            "xtask: a peek with the ended child's pid looks into nothing of the slot's new task");
+    }
     ipc::task_destroy(next, npid);
     ipc::port_deallocate(ntp);
     ipc::port_deallocate(tp);
@@ -3391,6 +3399,8 @@ int main(int argc, char** argv) {
     check(send_right(carrier, q, 16 /*MOVE_RECEIVE*/) && ipc::port_type(q, &type) == 0 &&
               type == ipc::TYPE_SEND,
           "hook trip: the receive right leaves in a message");
+    check(!ipc::ready_hook_key(q) && !ipc::set_ready_hook(q, [](uint64_t) {}, 0xb0b1ULL),
+          "hook trip: a send-only name cannot replace the dormant hook");
     uint8_t rcv[128] = {};
     uint32_t osz = 0, back = 0;
     check(ipc::receive_into(carrier, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &osz) == 0 &&
@@ -3692,6 +3702,40 @@ int main(int argc, char** argv) {
     ipc::task_destroy(broker, bpid);
   }
 
+  // Bind queued-message inspection and delivery to the receiver captured
+  // when the hook was installed, including port sets and the zero-key API.
+  {
+    for (bool is_set : {false, true}) {
+      uint32_t port = ipc::port_allocate(1);
+      uint32_t watch = is_set ? ipc::port_allocate(3) : port;
+      if (is_set) check(!ipc::port_insert_member(port, watch), "identity: add watched member");
+      const uint64_t key = ipc::set_ready_hook(watch, [](uint64_t) {}, 0xabc001);
+      const uint64_t wrong = key ^ (1ull << 32);  // same slot, another generation
+      uint32_t request[] = {20, 24, port, 0, 0, 0x7272};
+      check(key && !ipc::kernel_send(port, 20, reinterpret_cast<const uint8_t*>(request), sizeof request),
+            "identity: queue current receiver message");
+      uint32_t buffer[32];
+      memset(buffer, 0x5a, sizeof buffer);
+      uint32_t bytes = 0;
+      bool more = true;
+      check(!ipc::peek(watch, &bytes, nullptr, wrong) &&
+                ipc::receive_into(watch, 2, reinterpret_cast<uint64_t>(buffer), sizeof buffer,
+                                  &bytes, nullptr, &more, wrong) == ipc::MACH_RCV_INVALID_NAME &&
+                !more && buffer[0] == 0x5a5a5a5a && ipc::peek(watch, &bytes, nullptr, key),
+            "identity: stale generation cannot inspect or consume a queued message");
+      check(!ipc::receive_into(watch, 2, reinterpret_cast<uint64_t>(buffer), sizeof buffer,
+                                &bytes, nullptr, &more, key) && bytes == sizeof request &&
+                buffer[5] == request[5] && !more,
+            "identity: captured receiver delivers its message");
+      check(!ipc::kernel_send(port, 20, reinterpret_cast<const uint8_t*>(request), sizeof request) &&
+                ipc::peek(watch, &bytes) &&
+                !ipc::receive_into(watch, 2, reinterpret_cast<uint64_t>(buffer), sizeof buffer, &bytes),
+            "identity: ordinary zero-key callers still work");
+      ipc::clear_ready_hook(watch, 0xabc001);
+      if (is_set) check(!ipc::port_mod_refs(watch, 3, -1), "identity: release set");
+      check(!ipc::port_destruct(port, 0, 0), "identity: release receiver");
+    }
+  }
   bootstrap_slot_lifecycle();
 
   // The reply buffer belongs to the kobject handler. Delivery must still

@@ -5,6 +5,7 @@
 
 #include <linux/futex.h>
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -36,72 +37,66 @@ int g_max_active_constrained_override = 0;
 int g_fail_worker_create_count = 0;
 
 namespace {
-int g_base_nice = 0;           // the process's niceness at its start (inherited by forks)
-int g_nice_floor = 0;          // lowest nice value permitted by RLIMIT_NICE (clamped <= g_base_nice)
-bool g_nice_usable = false;    // qos_nice_init found it may go back to g_base_nice
-thread_local int t_nice = INT_MIN;  // the target nice value set on this thread (INT_MIN: unset)
-thread_local bool t_compositor = false;  // display compositor thread: keep at least kNiceCompositor
+int g_base_nice = 0, g_min_nice = 0;  // startup niceness and RLIMIT_NICE floor
+bool g_nice_usable = false;
+thread_local int32_t t_nice = INT32_MIN;  // fallback cache when running without ThreadHost
+thread_local uint32_t t_qos_state = 0;
 
-// Milder than Android's own background (+10): XNU lends a waiter's QoS to the thread it waits
-// on, which nothing here does, so a screen thread waiting on background work still gets it
-// done at a third of a processor's share under full load, not a tenth. Negative deltas keep
-// compositor and interactive guest threads ahead of default daemons while remaining below
-// gpu-host and the display link (nice -8).
-constexpr int kNiceCompositor = -6, kNiceUserInteractive = -4, kNiceUserInitiated = -2;
-constexpr int kNiceUtility = 2, kNiceBackground = 6;
+int32_t self_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
 
-void set_nice_delta_tid(int32_t tid, int delta) {
+void apply_nice_tid(int32_t tid, int32_t* cached, int delta) {
   if (!g_nice_usable) return;
-  const int32_t self = static_cast<int32_t>(syscall(SYS_gettid));
-  if (tid <= 0 || tid == self) {
-    if (t_compositor && delta > kNiceCompositor) delta = kNiceCompositor;
-    int target = g_base_nice + delta;
-    if (target < g_nice_floor) target = g_nice_floor;
-    if (target > 19) target = 19;
-    if (target == t_nice) return;
-    if (setpriority(PRIO_PROCESS, static_cast<id_t>(self), target) == 0) t_nice = target;
+  const int target = qos_nice::target_nice(g_base_nice, g_min_nice, delta);
+  const int eff = target - g_base_nice;
+  if (cached && __atomic_load_n(cached, __ATOMIC_RELAXED) == eff) return;
+  const int saved = errno;
+  if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), target) == 0) {
+    if (cached) __atomic_store_n(cached, eff, __ATOMIC_RELAXED);
+  } else if ((errno == EACCES || errno == EPERM) && target < g_base_nice &&
+             (!cached || __atomic_load_n(cached, __ATOMIC_RELAXED) != 0) &&
+             setpriority(PRIO_PROCESS, static_cast<id_t>(tid), qos_nice::clamp_nice(g_base_nice)) == 0) {
+    // Best-effort under restricted RLIMIT_NICE/LSM: restore to base nice so a demoted thread never sticks.
+    if (cached) __atomic_store_n(cached, 0, __ATOMIC_RELAXED);
+  }
+  errno = saved;
+}
+
+template <typename Fn>
+void update_thread_nice(ThreadHost* th, int32_t tid, Fn&& mutate) {
+  if (!th) {
+    t_qos_state = mutate(t_qos_state);
+    apply_nice_tid(tid, &t_nice, qos_nice::effective_nice_delta(t_qos_state));
     return;
   }
-  int target = g_base_nice + delta;
-  if (target < g_nice_floor) target = g_nice_floor;
-  if (target > 19) target = 19;
-  setpriority(PRIO_PROCESS, static_cast<id_t>(tid), target);
-}
-void set_nice_delta(int delta) { set_nice_delta_tid(0, delta); }
-
-int qos_delta(uint32_t qos) {
-  if (qos == 1 || qos == 2) return kNiceBackground;
-  if (qos == 3) return kNiceUtility;
-  if (qos == 5) return kNiceUserInitiated;
-  if (qos == 6) return kNiceUserInteractive;
-  return 0;
+  while (__atomic_exchange_n(&th->nice_lock, 1, __ATOMIC_ACQUIRE) != 0) sched_yield();
+  th->qos_policy_state = mutate(th->qos_policy_state);
+  apply_nice_tid(tid, &th->nice_delta, qos_nice::effective_nice_delta(th->qos_policy_state));
+  __atomic_store_n(&th->nice_lock, 0, __ATOMIC_RELEASE);
 }
 
-void qos_nice_apply_impl(uint32_t qos) { set_nice_delta(qos_delta(qos)); }
+void qos_nice_reset_worker(uint32_t qos) {
+  update_thread_nice(self_thread(), self_tid(),
+                     [qos](uint32_t) { return qos_nice::pack_state(qos, false, false); });
+}
 
 void qos_nice_compositor_impl() {
-  t_compositor = true;
-  set_nice_delta(kNiceCompositor);
+  update_thread_nice(self_thread(), self_tid(),
+                     [](uint32_t st) { return st | qos_nice::kStateRealtimeBit; });
 }
 
-void qos_nice_background_impl(bool background) { set_nice_delta(background ? kNiceBackground : 0); }
-
-void qos_nice_apply_tid_impl(int32_t tid, uint32_t qos) { set_nice_delta_tid(tid, qos_delta(qos)); }
-
-void qos_nice_compositor_tid_impl(int32_t tid) { set_nice_delta_tid(tid, kNiceCompositor); }
-
-void qos_nice_background_tid_impl(int32_t tid, bool background) {
-  set_nice_delta_tid(tid, background ? kNiceBackground : 0);
+void qos_nice_compositor_tid_impl(int32_t tid) {
+  if (tid <= 0 || tid == self_tid()) {
+    qos_nice_compositor_impl();
+    return;
+  }
+  apply_nice_tid(tid, nullptr, qos_nice::kNiceRealtime);
 }
 }  // namespace
 
 void qos_nice_init() {
   g_qos_nice_apply_fn = nullptr;
   g_qos_nice_compositor_fn = nullptr;
-  g_qos_nice_background_fn = nullptr;
-  g_qos_nice_apply_tid_fn = nullptr;
   g_qos_nice_compositor_tid_fn = nullptr;
-  g_qos_nice_background_tid_fn = nullptr;
   errno = 0;
   const int base = getpriority(PRIO_PROCESS, 0);
   if (base == -1 && errno) return;
@@ -109,25 +104,50 @@ void qos_nice_init() {
   // (Android's init gives every process 40, permitting nice values down to -20).
   struct rlimit rl = {};
   if (getrlimit(RLIMIT_NICE, &rl) != 0) return;
-  const int floor = rl.rlim_cur == RLIM_INFINITY ? -20
-      : (rl.rlim_cur >= 40 ? -20 : (rl.rlim_cur == 0 ? 20 : 20 - static_cast<int>(rl.rlim_cur)));
-  const bool back = floor <= base;
+  const int min_nice = (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= 40) ? -20
+                       : rl.rlim_cur > 0 ? 20 - static_cast<int>(rl.rlim_cur) : 20;
   g_base_nice = base;
-  g_nice_floor = floor < base ? floor : base;
-  g_nice_usable = g_qos_nice && back;
+  g_min_nice = min_nice;
+  g_nice_usable = g_qos_nice && min_nice <= base;
   if (g_nice_usable) {
-    g_qos_nice_apply_fn = qos_nice_apply_impl;
+    g_qos_nice_apply_fn = qos_nice_apply;
     g_qos_nice_compositor_fn = qos_nice_compositor_impl;
-    g_qos_nice_background_fn = qos_nice_background_impl;
-    g_qos_nice_apply_tid_fn = qos_nice_apply_tid_impl;
     g_qos_nice_compositor_tid_fn = qos_nice_compositor_tid_impl;
-    g_qos_nice_background_tid_fn = qos_nice_background_tid_impl;
-  } else if (g_qos_nice && !back) {
+  } else if (g_qos_nice && min_nice > base) {
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);
   }
 }
 
+void qos_nice_reset_self() {
+  t_nice = INT32_MIN;
+  t_qos_state = 0;
+  ThreadHost* th = self_thread();
+  if (th) { th->qos_policy_state = 0; th->nice_delta = INT32_MIN; th->nice_lock = 0; }
+  apply_nice_tid(self_tid(), th ? &th->nice_delta : &t_nice, 0);
+}
+
+void qos_nice_set_self(qos_nice::SetSelfAction act) {
+  update_thread_nice(self_thread(), self_tid(),
+                     [act](uint32_t st) { return qos_nice::apply_set_self_state(st, act); });
+}
+void qos_nice_apply(uint32_t qos) {
+  update_thread_nice(self_thread(), self_tid(),
+                     [qos](uint32_t st) { return qos_nice::apply_policy_state(st, {0, qos_nice::PolicyOp::kSetQos, qos}); });
+}
+void qos_nice_background(bool bg) {
+  update_thread_nice(self_thread(), self_tid(), [bg](uint32_t st) {
+    return qos_nice::apply_policy_state(st, {0, qos_nice::PolicyOp::kSetBackground, bg ? 1u : 0u});
+  });
+}
+
+bool qos_nice_apply_policy(uint32_t port, qos_nice::PolicyAction act) {
+  return thread_with_port(port, [](ThreadHost* th, void* ctx) {
+    const auto a = *static_cast<const qos_nice::PolicyAction*>(ctx);
+    update_thread_nice(th, th == self_thread() ? self_tid() : th->host_tid,
+                       [a](uint32_t st) { return qos_nice::apply_policy_state(st, a); });
+  }, &act);
+}
 namespace {
 
 long futex(void* addr, int op, int val, const struct timespec* ts = nullptr) {
@@ -143,7 +163,7 @@ struct Start {
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
   uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
-  uint32_t qos = 0;           // initial XNU thread QoS class (1..6, or 0 for default)
+  uint32_t initial_qos = 0;   // PTHREAD_START_QOSCLASS (0: reset to process base nice)
   sem_t* ready = nullptr;     // only bsdthread_create waits for a live thread port
   bool suspended = false;     // PTHREAD_START_SUSPENDED: held until thread_resume
   bool whole_state = false;   // thread_create_running: starts at state, not regs
@@ -159,15 +179,15 @@ void* host_thread_main(void* arg) {
   ThreadHost* th = thread_prepare();
   guest_signals_set_mask(th, s.sigmask);
   th->pthread_made = !s.whole_state;
-  th->thread_port_key = s.port_key;
+  // Reset any creator-inherited niceness (-4/-6/+6) before publishing the thread port so a
+  // concurrent task_threads + thread_policy_set cannot be overwritten by startup init; a
+  // workqueue worker sets niceness as it takes its work.
+  if (!s.worker) qos_nice_apply(s.initial_qos);
+  __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
-  // A thread made by a background worker has its niceness: a plain thread starts at its
-  // requested QoS (or the process's own; a worker's is set as it takes its work).
-  if (!s.worker) {
-    qos_nice_apply(s.qos);
-    if (s.qos == 6) gpu::register_active_thread_if_wired(0);
-  }
+  if (!s.worker && s.initial_qos == qos_nice::kQosUserInteractive)
+    gpu::register_active_thread_if_wired(0);
   if (s.worker) {
     t_worker = s.worker;
     t_workqueue_worker = true;
@@ -289,15 +309,14 @@ bool take_pending(Request& rq) {
   return found;
 }
 
-uint32_t upcall_from_priority(uint64_t pp) {
-  uint32_t qos_bits = static_cast<uint32_t>((pp >> 8) & 0x3fff);
-  uint32_t qos = qos_bits ? static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1 : 4;  // default
-  uint32_t f = 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | (qos & 0xfff);
-  if (pp & 0x80000000ull) f |= kFlagOvercommit;
+Request request_from_priority(uint64_t pp) {
+  const auto q = qos_nice::decode_workq_request_qos(pp);
+  uint32_t f = 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | (q.upcall_qos & 0xfff);
+  if (pp & qos_nice::kPrioOvercommitFlag) f |= kFlagOvercommit;
   // The cooperative pool (Swift concurrency): the worker must come up marked as such,
   // or libdispatch drains the ordinary root queue of that QoS and the tasks never run.
-  if (pp & 0x08000000ull) f |= 0x01000000;  // _PTHREAD_PRIORITY_COOPERATIVE_FLAG -> WQ_FLAG_THREAD_COOPERATIVE
-  return f;
+  if (pp & qos_nice::kPrioCooperativeFlag) f |= 0x01000000;  // COOPERATIVE
+  return Request{.upcall_flags = f, .wl_id = 0, .sched_qos = q.sched_qos};
 }
 
 // Registers for entering _pthread_wqthread on a worker's stack. For a KEVENT upcall the
@@ -373,10 +392,9 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
   r.x[4] = flags | 0x00200000 /*TSD_BASE_SET*/ | (reuse ? 0x00020000 /*REUSE*/ : 0);
   r.x18 = self + g_reg.tsd_offset;
   *out = r;
-  // (On the worker's own thread: its start, or its return for more work.) The manager
-  // thread carries no QoS: the process's own niceness.
-  const uint32_t qos = (flags & 0x00004000 /*PRIO_QOS*/) ? (flags & 0xfff) : 0;
-  qos_nice_apply(qos);
+  // On the worker's own thread (fresh start or reuse): drop any previous item's RT/BG
+  // policy and apply the request's effective scheduling QoS (the manager carries none).
+  qos_nice_reset_worker((flags & 0x00004000 /*PRIO_QOS*/) ? w.req.sched_qos : 0);
   return true;
 }
 
@@ -501,7 +519,7 @@ void sync_worker_port(ThreadHost* th, Worker* w) {
         w->port_key = ipc::kobject_key(cur, mig::Kobj::kThread);
       }
     }
-    th->thread_port_key = w->port_key;
+    __atomic_store_n(&th->thread_port_key, w->port_key, __ATOMIC_RELEASE);
     __atomic_store_n(&th->thread_port, cur, __ATOMIC_RELEASE);
   }
   if (old_port != cur) {
@@ -648,14 +666,15 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
 void workloop_request(uint64_t id, int32_t qos) {
   // Called with the kevent lock held; one request per idle workloop (it is marked as
   // being served when a thread collects it).
-  uint32_t q = 4;
-  uint32_t qos_bits = static_cast<uint32_t>((static_cast<uint32_t>(qos) >> 8) & 0x3fff);
-  if (qos_bits) q = static_cast<uint32_t>(__builtin_ctz(qos_bits)) + 1;
-  ILOG(kTrap, "  workq: workloop %#llx request qos %u", (unsigned long long)id, q);
+  const auto q = qos_nice::decode_workq_request_qos(static_cast<uint32_t>(qos));
+  ILOG(kTrap, "  workq: workloop %#llx request qos %u (sched %u)",
+       (unsigned long long)id, q.upcall_qos, q.sched_qos);
   WakeBatch batch;
   {
     Hold h(g_wq_lock);
-    Request rq{0x00040000 | 0x00004000 | q | kFlagKevent | kFlagWorkloop, id};
+    Request rq{.upcall_flags = 0x00040000 | 0x00004000 | q.upcall_qos | kFlagKevent | kFlagWorkloop,
+               .wl_id = id,
+               .sched_qos = q.sched_qos};
     start_worker(rq, &batch);
   }
   batch.flush();
@@ -672,10 +691,8 @@ void reset_after_fork() {
   t_worker = nullptr;
   t_workqueue_worker = false;
   t_constrained_worker = false;
-  t_compositor = false;
-  // The child's one thread may be a background worker's copy: the process's own niceness.
-  t_nice = INT_MIN;
-  qos_nice_apply(0);
+  // The child's one thread may inherit elevated or background niceness: reset to base.
+  qos_nice_reset_self();
   new (&g_wq_lock) Lock();
   g_idle = nullptr;
   g_nworkers = 0;
@@ -705,9 +722,14 @@ void kevent_request(bool manager) {
     if (g_kevent_requested[manager].exchange(true)) return;
     ILOG(kTrap, "  workq: kevent request%s", manager ? " (manager)" : "");
     // The manager thread carries no QoS; a kevent thread runs at default QoS (4).
-    start_worker(Request{manager ? (0x00040000 | kFlagKevent | kFlagManager)
-                                 : (0x00040000 | 0x00004000 | 4 | kFlagKevent)},
-                 &batch);
+    Request rq{};
+    if (manager) {
+      rq.upcall_flags = 0x00040000 | kFlagKevent | kFlagManager;
+    } else {
+      rq.upcall_flags = 0x00040000 | 0x00004000 | qos_nice::kQosDefault | kFlagKevent;
+      rq.sched_qos = qos_nice::kQosDefault;
+    }
+    start_worker(rq, &batch);
   }
   batch.flush();
 }
@@ -743,10 +765,10 @@ int start(Start* s) {
 }
 }  // namespace
 
-int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t qos) {
+int spawn(const GuestRegs& r, uint32_t port, bool suspended, uint32_t initial_qos) {
   auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  s->initial_qos = initial_qos;
   s->suspended = suspended;
-  s->qos = qos;
   return start(s);
 }
 
@@ -762,9 +784,10 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   uint32_t flags = static_cast<uint32_t>(a[4]);
   if (!(flags & 0x01000000)) return trap::Sys::fail(darwin::EINVAL_);  // PTHREAD_START_CUSTOM
   const bool suspended = flags & 0x20000000u;                          // PTHREAD_START_SUSPENDED
-  const uint32_t qos = (flags & 0x08000000u /*PTHREAD_START_QOSCLASS*/)
-                           ? qos_class_from_pthread_priority(flags)
-                           : 0u;
+  const uint32_t init_qos = (!(flags & qos_nice::kPthreadStartSetSched) &&
+                             (flags & qos_nice::kPthreadStartQosClass))
+                                ? qos_nice::decode_pthread_priority(flags & qos_nice::kPthreadStartQosMask).qos
+                                : 0u;
   flags &= ~0x20000000u;
   flags |= 0x10000000;                                                 // TSD_BASE_SET
   uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
@@ -780,7 +803,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x18 = a[3] + g_reg.tsd_offset;
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
-  if (int err = spawn(r, port, suspended, qos)) {
+  if (int err = spawn(r, port, suspended, init_qos)) {
     ipc::kobject_destroy(port);
     ipc::port_deallocate(port);
     return trap::Sys::fail(darwin::err(err));
@@ -827,7 +850,7 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
     case 0x020:  // WQOPS_QUEUE_REQTHREADS(n = a[2], priority = a[3])
     case 0x030: {
       int n = static_cast<int>(a[2]);
-      Request rq{upcall_from_priority(a[3])};
+      Request rq = request_from_priority(a[3]);
       WakeBatch batch;
       {
         Hold h(g_wq_lock);

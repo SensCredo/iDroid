@@ -228,7 +228,7 @@ public final class IosFiles extends DocumentsProvider {
 
     private void addDocument(MatrixCursor c, String id, File f) {
         int flags = 0;
-        boolean top = id.endsWith(":");
+        boolean top = IosFileTree.isRootId(id);
         boolean directory = f.isDirectory();
         if (directory) {
             if (f.canWrite()) flags |= Document.FLAG_DIR_SUPPORTS_CREATE;
@@ -430,7 +430,7 @@ public final class IosFiles extends DocumentsProvider {
 
     @Override
     public String renameDocument(String id, String displayName) throws FileNotFoundException {
-        if (id.endsWith(":")) throw new FileNotFoundException("a root is not renamed");
+        if (IosFileTree.isRootId(id)) throw new FileNotFoundException("a root is not renamed");
         File f = file(id);
         String name = displayName.replace('/', '_');
         String parentId = parent(id), to = id(parentId, name);
@@ -443,7 +443,7 @@ public final class IosFiles extends DocumentsProvider {
     @Override
     public void deleteDocument(String id) throws FileNotFoundException {
         File f = file(id);
-        if (id.endsWith(":")) throw new FileNotFoundException("a root is not deleted");
+        if (IosFileTree.isRootId(id)) throw new FileNotFoundException("a root is not deleted");
         if (!delete(f)) throw new FileNotFoundException("cannot delete " + id);
         changed(parent(id));
     }

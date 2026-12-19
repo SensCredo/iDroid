@@ -17,7 +17,7 @@ Signed-off-by: LiangKam <lweijin87@gmail.com>
  create mode 100644 guest/bundle/src/RgfxGLViewports.hpp
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index cd2e20dc04a437eb89e3f72e90e1864ca3a77d63..0ecad282b9c7b943bca847ec1b30bb16a0343d9f 100644
+index 8b227a8d42185fb076e700c2e97fdb6eea60eb76..29112b41f2be0112d458c04ede9d452e274b5119 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
 @@ -56,6 +56,7 @@
@@ -28,7 +28,7 @@ index cd2e20dc04a437eb89e3f72e90e1864ca3a77d63..0ecad282b9c7b943bca847ec1b30bb16
  #import "RgfxComputePipelineState.h"
  #import "RgfxEvent.h"
  #import "RgfxFence.h"
-@@ -4344,6 +4345,8 @@ - (void)useInternalResidencySets:(const id<MTLResidencySet> _Nonnull[_Nonnull])r
+@@ -4360,6 +4361,8 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
  #pragma clang attribute push(__attribute__((objc_externally_retained)), apply_to = objc_method)
  
  @implementation RgfxRenderCommandEncoder {
@@ -37,7 +37,7 @@ index cd2e20dc04a437eb89e3f72e90e1864ca3a77d63..0ecad282b9c7b943bca847ec1b30bb16
  	RgfxEncoder *_enc; // borrowed: the command buffer's encoder, or the segment below
  	// A parallel pass's sub-encoder's own stream, which the pass joins into its command buffer's
  	// at its end (RgfxEncoder::SegmentOf); null for an encoder of its own pass.
-@@ -4519,9 +4522,37 @@ - (void)endEncoding
+@@ -4536,9 +4539,37 @@ RGFX_LOG_UNRECOGNIZED
  
  // --- state -------------------------------------------------------------------
  
@@ -75,7 +75,7 @@ index cd2e20dc04a437eb89e3f72e90e1864ca3a77d63..0ecad282b9c7b943bca847ec1b30bb16
  		_pipeline = pipelineState;
  		if ([(id)pipelineState isKindOfClass:[RgfxRenderPipelineState class]])
  			_air = [(RgfxRenderPipelineState *)pipelineState rgfxStageArguments];
-@@ -4557,21 +4588,13 @@ - (void)setAlphaTestReferenceValue:(float)value
+@@ -4574,21 +4605,13 @@ RGFX_LOG_UNRECOGNIZED
  
  - (void)setViewport:(MTLViewport)viewport
  {

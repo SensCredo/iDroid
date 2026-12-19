@@ -111,6 +111,11 @@ final class IosFileTree {
 
     private IosFileTree() { }
 
+    static boolean isRootId(String id) {
+        int colon = id.indexOf(':');
+        return colon > 0 && colon == id.length() - 1;
+    }
+
     static boolean isHiddenBookkeeping(String name, boolean atRoot) {
         return atRoot && ROOT_BOOKKEEPING.contains(name);
     }
@@ -300,7 +305,8 @@ final class IosFileTree {
             throw new FileNotFoundException(parentId + ": " + e.getMessage());
         }
         File[] children = dir.listFiles();
-        if (children == null) return Collections.emptyList();
+        // A cross-provider move can delete the source after copying all listed children.
+        if (children == null) throw new FileNotFoundException("cannot list " + parentId);
         boolean atRoot = dirCanon.equals(baseCanon);
         String basePrefix = baseCanon.endsWith(File.separator) ? baseCanon : baseCanon + File.separator;
         List<File> visible = new ArrayList<>(children.length);

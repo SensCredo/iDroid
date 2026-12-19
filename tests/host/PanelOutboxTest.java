@@ -73,6 +73,13 @@ public final class PanelOutboxTest {
             out.sensor(300 + i, MOTION).put(new byte[44]);
         }
         if (!out.full()) throw new AssertionError("unbounded sensors");
+        out.reading(309, 1, 0, 0, 0);  // continuous samples still drop
+        out.reading(310, 6, 95, 100, 109);
+        ByteBuffer light = drain(out);
+        time(light, 310);
+        if (light.getInt() != SENSOR || light.getInt() != 6 || light.getFloat() != 95
+                || light.getFloat() != 100 || light.getFloat() != 109 || light.hasRemaining())
+            throw new AssertionError("lost ambient light change behind motion backlog");
         for (int i = 0; i < 100; ++i) out.input.sample(400 + i, TOUCH).putInt(i).put(new byte[12]);
         for (int i = 0; i < 100;) {
             input = drain(out);

@@ -24,10 +24,10 @@ Upstream-Status: Pending
  3 files changed, 104 insertions(+), 8 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 3a1ac02278adf2a58e0a27dcd840652f38293456..0dd3441248ca1dd078ebd90de5277584e16fbd69 100644
+index c4d1a0aadff332c7e09c048b75c6493ac672bfd0..3d9d7db17c95a50797f3d0e2631200cc19abe2ef 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -3094,7 +3094,7 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -3246,7 +3246,7 @@ pub(crate) fn run(core: Arc<Core>) {
                  |state| &mut state.held,
                  HELD,
                  &mut held,
@@ -36,7 +36,7 @@ index 3a1ac02278adf2a58e0a27dcd840652f38293456..0dd3441248ca1dd078ebd90de5277584
                  |_| true,
              );
              if let Some(((object, _), _)) = object {
-@@ -3119,7 +3119,7 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -3271,7 +3271,7 @@ pub(crate) fn run(core: Arc<Core>) {
                  |state| &mut state.owned,
                  OWNED,
                  &mut held,
@@ -45,7 +45,7 @@ index 3a1ac02278adf2a58e0a27dcd840652f38293456..0dd3441248ca1dd078ebd90de5277584
                  |(memory, _)| {
                      let done = bound(&core, memory);
                      binding = !done;
-@@ -3294,14 +3294,15 @@ const HELD: usize = 0;
+@@ -3446,14 +3446,15 @@ const HELD: usize = 0;
  const OWNED: usize = 1;
  
  /// The oldest entry of a queue of memory given back, taken out where its [`Wait`] is over and
@@ -65,7 +65,7 @@ index 3a1ac02278adf2a58e0a27dcd840652f38293456..0dd3441248ca1dd078ebd90de5277584
  /// oldest is a free in flight from the hold of the pool's lock that took it out ([`Freeing`]),
  /// which the entry taken out carries; one that goes back ends it with no free.
  fn ripe<'a, T>(
-@@ -3310,14 +3311,14 @@ fn ripe<'a, T>(
+@@ -3462,14 +3463,14 @@ fn ripe<'a, T>(
      queue: fn(&mut State) -> &mut VecDeque<(T, Wait)>,
      slot: usize,
      held: &mut bool,
@@ -82,7 +82,7 @@ index 3a1ac02278adf2a58e0a27dcd840652f38293456..0dd3441248ca1dd078ebd90de5277584
      core.pool.awaiting.store(true, Ordering::SeqCst);
      drop(state);
      // The device tests' gate for the releases' queue, where they set one.
-@@ -3327,6 +3328,17 @@ fn ripe<'a, T>(
+@@ -3479,6 +3480,17 @@ fn ripe<'a, T>(
      }
      let over = wait.over(core) && ready(&item);
      let mut state = core.pool.lock();

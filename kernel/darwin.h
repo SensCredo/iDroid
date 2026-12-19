@@ -59,6 +59,23 @@ inline constexpr int AT_REMOVEDIR_DATALESS_ = 0x100;
 // a small mbuf pool lowers it (a 6 MiB Mac in CI); the socket options and the sysctl agree.
 inline constexpr int kSbMax = 8 * 1024 * 1024;
 
+// A kauth_filesec (sys/kauth.h), what the *_extended calls and setattrlist's
+// ATTR_CMN_EXTENDED_SECURITY carry: a magic, the owner's and the group's 16-byte ids, then an
+// ACL: an entry count, flags and the entries of 24 bytes. A count of kFilesecNoAcl is no ACL,
+// and no entries. XNU refuses (EINVAL) another magic, or more than kAclMaxEntries entries.
+inline constexpr uint32_t kFilesecMagic = 0x012cc16du;
+inline constexpr size_t kFilesecHeader = 44;
+inline constexpr uint32_t kFilesecNoAcl = 0xffffffffu;
+inline constexpr uint32_t kAclMaxEntries = 128;
+inline constexpr size_t kAclEntrySize = 24;
+// The whole size of the filesec whose header (kFilesecHeader bytes) these are, or 0 if XNU
+// refuses it.
+inline size_t filesec_size(uint32_t magic, uint32_t count) {
+  if (magic != kFilesecMagic) return 0;
+  if (count == kFilesecNoAcl) return kFilesecHeader;
+  return count > kAclMaxEntries ? 0 : kFilesecHeader + count * kAclEntrySize;
+}
+
 // struct stat64 (Darwin, 144 bytes).
 struct timespec_ { int64_t sec; int64_t nsec; };
 struct stat64_ {

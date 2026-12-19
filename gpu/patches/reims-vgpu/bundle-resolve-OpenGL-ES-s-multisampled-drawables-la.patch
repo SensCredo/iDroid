@@ -26,10 +26,10 @@ Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
  4 files changed, 138 insertions(+), 5 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 87b0d31480e56285182ef5142ce755437eb046e5..339060acf52bfc33b2d70f9411f91a1930a46ff8 100644
+index 5b48b8bfc73bf68cb146441ef3fea793e3e65432..3cd89a1f85e08333b6f2ddc07e0e71243ad1040b 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
-@@ -1815,6 +1815,9 @@ static NSError *rgfxCommandBufferError(NSInteger code);
+@@ -1816,6 +1816,9 @@ - (void)rgfxTakeStopped;
  // command buffer vends them.
  @interface RgfxRenderCommandEncoder ()
  @property(nonatomic, strong) MTLRenderPassDescriptor *rgfxRotatedStores;
@@ -39,7 +39,7 @@ index 87b0d31480e56285182ef5142ce755437eb046e5..339060acf52bfc33b2d70f9411f91a19
  @property(nonatomic, strong) RgfxSeparateDepthStencil *rgfxSeparateDepthStencil;
  // At a draw: each stage's bound textures over IOSurfaces its function writes, as written. Direct:
  // a draw calls it with no message.
-@@ -2231,6 +2234,7 @@ enum RgfxStage : unsigned {
+@@ -2234,6 +2237,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
  	const bool programmed = fillSamplePositions(renderPassDescriptor, &positions);
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
@@ -47,7 +47,7 @@ index 87b0d31480e56285182ef5142ce755437eb046e5..339060acf52bfc33b2d70f9411f91a19
  	MTLRenderPassDescriptor *stores = nil;
  	if (rotate)
  		renderPassDescriptor = rgfxRotatedPrepare(self, renderPassDescriptor, &stores);
-@@ -2256,6 +2260,7 @@ enum RgfxStage : unsigned {
+@@ -2261,6 +2265,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
  		enc.rgfxRotatedStores = stores;
  	if (dsStores != nil)
  		enc.rgfxSeparateDepthStencil = dsStores;
@@ -55,7 +55,7 @@ index 87b0d31480e56285182ef5142ce755437eb046e5..339060acf52bfc33b2d70f9411f91a19
  	[enc rgfxSetTileWidth:renderPassDescriptor.tileWidth height:renderPassDescriptor.tileHeight];
  	[enc rgfxSetBarrierSlot:[_queue rgfxTakeBarrierSlot] begin:YES];
  	return enc;
-@@ -4409,6 +4414,10 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+@@ -4424,6 +4429,10 @@ @implementation RgfxRenderCommandEncoder {
  	// index:, where `_restartSet` (else their index type's all-ones index, as before any call).
  	BOOL _restartSet;
  	NSUInteger _restartIndex;
@@ -66,8 +66,8 @@ index 87b0d31480e56285182ef5142ce755437eb046e5..339060acf52bfc33b2d70f9411f91a19
  }
  
  - (void)rgfxNoteDrawWrites
-@@ -4547,10 +4556,78 @@ RGFX_LOG_UNRECOGNIZED
- 		                              _rgfxSeparateDepthStencil);
+@@ -4563,10 +4572,78 @@ - (void)endEncoding
+ 			[(RgfxCmdBuffer *)_commandBufferHold rgfxNoteAttachmentTransferFailure];
  		_rgfxSeparateDepthStencil = nil;
  	}
 +	if (_lateResolves != nil) {
@@ -145,7 +145,7 @@ index 87b0d31480e56285182ef5142ce755437eb046e5..339060acf52bfc33b2d70f9411f91a19
  // --- state -------------------------------------------------------------------
  
  - (void)rgfxApplyViewports
-@@ -4706,6 +4783,12 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4722,6 +4799,12 @@ - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colo
  {
  	if (_rgfxRotatedStores != nil && colorAttachmentIndex < 8)
  		_rgfxRotatedStores.colorAttachments[colorAttachmentIndex].storeAction = storeAction;
@@ -194,7 +194,7 @@ index 033e4ba4e92973b0e5d431cfa2fad86f7ad92773..3faa00e12ed5e82350008a1dcfcd3082
  {
  	static std::mutex lock;
  	std::lock_guard<std::mutex> hold(lock);
-@@ -227,7 +230,9 @@ static id<MTLTexture> invertedTexture(id<MTLTexture> target, const char *key)
+@@ -227,7 +230,9 @@ static bool yInverted(MTLRenderPassColorAttachmentDescriptor *a)
  	if (texture != nil)
  		return texture;
  	MTLTextureDescriptor *d =

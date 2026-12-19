@@ -11,7 +11,7 @@ Signed-off-by: LiangKam <lweijin87@gmail.com>
  1 file changed, 58 insertions(+)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index c3124a0c06d585cb8001e2c931ad16b9345b988c..cd2e20dc04a437eb89e3f72e90e1864ca3a77d63 100644
+index 99ce1840c742ff20feee1462c804b208b4af8c62..8b227a8d42185fb076e700c2e97fdb6eea60eb76 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
 @@ -52,6 +52,7 @@
@@ -22,7 +22,7 @@ index c3124a0c06d585cb8001e2c931ad16b9345b988c..cd2e20dc04a437eb89e3f72e90e1864c
  #import "RgfxCommandObjects.h"
  #include "RgfxLogOnce.hpp"
  #import "RgfxBuffer.h"
-@@ -4982,10 +4983,55 @@ - (void)setTessellationFactorScale:(float)scale
+@@ -4999,10 +5000,55 @@ RGFX_LOG_UNRECOGNIZED
  
  // --- draws -------------------------------------------------------------------
  
@@ -78,7 +78,7 @@ index c3124a0c06d585cb8001e2c931ad16b9345b988c..cd2e20dc04a437eb89e3f72e90e1864c
  	[self rgfxNoteDrawWrites];
  	_enc->renderDrawPrimitives(static_cast<uint64_t>(primitiveType), vertexStart, vertexCount);
  }
-@@ -4994,6 +5040,12 @@ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+@@ -5011,6 +5057,12 @@ RGFX_LOG_UNRECOGNIZED
             vertexCount:(NSUInteger)vertexCount
           instanceCount:(NSUInteger)instanceCount
  {
@@ -91,7 +91,7 @@ index c3124a0c06d585cb8001e2c931ad16b9345b988c..cd2e20dc04a437eb89e3f72e90e1864c
  	[self rgfxNoteDrawWrites];
  	_enc->renderDrawPrimitivesInstances(static_cast<uint64_t>(primitiveType), vertexStart,
  	                                    vertexCount, instanceCount);
-@@ -5004,6 +5056,12 @@ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+@@ -5021,6 +5073,12 @@ RGFX_LOG_UNRECOGNIZED
           instanceCount:(NSUInteger)instanceCount
            baseInstance:(NSUInteger)baseInstance
  {

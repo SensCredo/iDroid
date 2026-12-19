@@ -133,7 +133,16 @@ static void mock_set_msgs(uint32_t port, int n) {
 
 void set_ready_batch_hook(ReadyBatchHook) {}
 
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
+static void (*on_identity)();
+uint64_t ready_hook_key(uint32_t name) {
+  if (auto step = on_identity) {
+    on_identity = nullptr;
+    step();
+  }
+  return name < kMaxMockPorts ? static_cast<uint64_t>(name) + 1 : 0;
+}
+
+uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
   bool ready = false;
   {
     std::lock_guard<std::mutex> g(g_ipc_mu);
@@ -144,6 +153,7 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
     }
   }
   if (ready && hook) hook(cookie);
+  return ready_hook_key(name);
 }
 
 void clear_ready_hook(uint32_t name, uint64_t cookie) {
@@ -154,7 +164,8 @@ void clear_ready_hook(uint32_t name, uint64_t cookie) {
   }
 }
 
-bool peek(uint32_t name, uint32_t* size, uint32_t* member) {
+bool peek(uint32_t name, uint32_t* size, uint32_t* member, uint64_t key) {
+  if (key && key != ready_hook_key(name)) return false;
   std::lock_guard<std::mutex> g(g_ipc_mu);
   if (name >= kMaxMockPorts || g_ports[name].msgs <= 0) return false;
   if (size) *size = kMockMsgSize;
@@ -163,7 +174,11 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member) {
 }
 
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t cap,
-                      uint32_t* out_size, uint32_t* out_member, bool* out_more) {
+                      uint32_t* out_size, uint32_t* out_member, bool* out_more, uint64_t key) {
+  if (key && key != ready_hook_key(name)) {
+    if (out_more) *out_more = false;
+    return MACH_RCV_INVALID_NAME;
+  }
   std::lock_guard<std::mutex> g(g_ipc_mu);
   if (name >= kMaxMockPorts || g_ports[name].msgs <= 0) {
     if (out_more) *out_more = false;
@@ -888,6 +903,37 @@ void test_workq_and_workloop() {
   check_active_invariants(wkq, 0, "wl: removed on delete");
 }
 
+void test_readd_pins_workloop() {
+  constexpr uint64_t id = 0x7f00013;
+  ipc::mock_set_msgs(91, 0);
+  KevHold h;
+  int kq = find_workloop(id, true);
+  check(kq >= 0, "re-add: allocate idle workloop");
+  if (kq < 0) return;
+  Kev add{};
+  add.ident = 91;
+  add.filter = EVFILT_MACHPORT;
+  add.flags = EV_ADD;
+  check(!apply(kq, add), "re-add: register port");
+  ipc::on_identity = [] {
+    KevHold nested;
+    int slot = find_workloop(id, false);
+    if (slot < 0) return;
+    int old = find(slot, 91, EVFILT_MACHPORT, 0, false);
+    check(old >= 0, "re-add: original registration exists");
+    if (old < 0) return;
+    drop(old);
+    reclaim_workloops();
+    check(find_workloop(id, false) == slot, "re-add: empty workloop keeps its index during lookup");
+  };
+  check(!apply(kq, add) && !ipc::on_identity, "re-add: install after concurrent delete");
+  int fresh = find(kq, 91, EVFILT_MACHPORT, 0, false);
+  check(fresh >= 0 && !g_kqs[kq].active_refs, "re-add: release pin after registration");
+  if (fresh >= 0) drop(fresh);
+  reclaim_workloops();
+  check(find_workloop(id, false) < 0, "re-add: empty workloop can be reclaimed again");
+}
+
 void test_reset_after_fork() {
   auto kr = kqueue_create();
   check(!kr.err && kr.v0 > 0, "fork-reset: parent kqueue_create");
@@ -942,6 +988,7 @@ int main() {
   idroid::kevent::test_large_sparse_and_truncation();
   idroid::kevent::test_flags_and_mutations();
   idroid::kevent::test_workq_and_workloop();
+  idroid::kevent::test_readd_pins_workloop();
   idroid::kevent::test_reset_after_fork();
   if (idroid::kevent::g_failures) return 1;
   puts("keventactivetest: all ok");

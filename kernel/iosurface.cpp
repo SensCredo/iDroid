@@ -1176,9 +1176,10 @@ void create_failed(const char* why, const Props& p, int32_t ret, bool fallback =
                  static_cast<char>(p.pixel_format >> 8), static_cast<char>(p.pixel_format), 0};
   for (char& c : fmt)
     if (c && (c < 0x20 || c > 0x7e)) c = '?';
-  logf("ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u bpr %llu bpe %u size %#llx: %#x%s",
+  logf("ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u bpr %llu bpe %u ew %u eh %u off %#llx size %#llx: %#x%s",
        base ? base + 1 : g_exe_path, why, (unsigned long long)p.width, (unsigned long long)p.height,
        p.pixel_format, fmt, p.plane_count, (unsigned long long)p.bytes_per_row, p.bytes_per_element,
+       p.element_width, p.element_height, (unsigned long long)p.offset,
        (unsigned long long)p.alloc_size, static_cast<uint32_t>(ret),
        n == limit ? " (no more of these from this process)" : "");
 }

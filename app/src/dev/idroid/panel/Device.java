@@ -139,6 +139,12 @@ enum Device {
         return members[0].substring(members[0].lastIndexOf('/') + 1);
     }
 
+    /** The App cryptex member name in the IPSW, or null when the firmware has none. */
+    String appCryptex() {
+        for (String m : members) if (m.endsWith(".dmg")) return m;
+        return null;
+    }
+
     /** Where this device's root, firmware and logs are. */
     File home(Context c) {
         if (subdirectory == null) return c.getFilesDir();

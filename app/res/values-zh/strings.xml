@@ -244,11 +244,6 @@
     <string name="stop_on_remove">划掉任务时关闭 iOS</string>
     <string name="stop_on_remove_detail">从安卓最近任务中划掉 iPhone 会结束当前会话，未保存的内容可能丢失。仅返回桌面会继续运行。</string>
     <string name="settings_pip_off">返回安卓桌面时，将 %1$s 放到后台</string>
-    <string name="settings_island">顶部遮挡</string>
-    <string name="settings_island_off">关闭</string>
-    <string name="settings_island_island">灵动岛</string>
-    <string name="settings_island_notch">刘海</string>
-    <string name="settings_island_note">仅外观: 在面板上绘制刘海或灵动岛。客系统的安全区域和灵动岛交互不受影响。</string>
     <string name="settings_watch_charger">手表放在充电器上</string>
     <string name="settings_watch_charger_on">随手机充电，闲置时进入床头钟模式</string>
     <string name="settings_watch_charger_off">戴在手上，使用电池</string>

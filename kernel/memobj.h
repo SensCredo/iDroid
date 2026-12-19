@@ -62,8 +62,8 @@ bool on_remote_fault(uint64_t addr);
 // Releases any pending cross-task mappings owned by a dying task.
 void task_gone(int task);
 
-// mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
-// ranges map the same file; others are copied). Returns a kern_return_t.
+// mach_vm_remap within this task: share the pages or take an independent copy,
+// including when a fixed destination overlaps src. Returns a kern_return_t.
 int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
           int* cur, int* max, bool prot_inout = false);
 

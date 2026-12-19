@@ -15,16 +15,16 @@ Signed-off-by: 枫秋秋秋秋秋 <cnmsgkqing@hotmail.com>
 Upstream-Status: Pending
 Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
 ---
- guest/bundle/src/RgfxCommandObjects.mm  |  43 ++++++-
+ guest/bundle/src/RgfxCommandObjects.mm  |  42 ++++++-
  guest/bundle/tests/protocol_members.txt |   2 +-
  guest/bundle/tests/shell_tests.mm       | 146 +++++++++++++++++++++++-
- 3 files changed, 183 insertions(+), 8 deletions(-)
+ 3 files changed, 182 insertions(+), 8 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 0ecad282b9c7b943bca847ec1b30bb16a0343d9f..87b0d31480e56285182ef5142ce755437eb046e5 100644
+index 29112b41f2be0112d458c04ede9d452e274b5119..5b48b8bfc73bf68cb146441ef3fea793e3e65432 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
-@@ -1790,6 +1790,8 @@ static void rgfxRaiseAtNilSet(BOOL adding)
+@@ -1790,6 +1790,8 @@ - (dispatch_group_t)rgfxCommittedGroup
  // RgfxCmdBuffer
  // =============================================================================
  
@@ -33,31 +33,31 @@ index 0ecad282b9c7b943bca847ec1b30bb16a0343d9f..87b0d31480e56285182ef5142ce75543
  // The delivery entries the reader's handlers call (defined below); declared here so the
  // lambdas in `commit` see their signatures.
  @interface RgfxCmdBuffer () <RgfxTurnBuffer>
-@@ -1804,6 +1806,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
- - (void)rgfxWaitFor:(dispatch_group_t)group reached:(const std::atomic<bool> *)reached;
+@@ -1805,6 +1807,7 @@ - (void)rgfxWaitFor:(dispatch_group_t)group reached:(const std::atomic<bool> *)r
  - (void)rgfxWaitSubmittedInKext;
  - (void)rgfxFailUnposted:(NSInteger)code;
+ - (void)rgfxNoteAttachmentTransferFailure;
 +- (void)rgfxNoteUnsupportedViewportTransform;
  - (void)rgfxLetRegionWorkGo;
  - (void)rgfxTakeStopped;
  @end
-@@ -1963,6 +1966,7 @@ enum RgfxStage : unsigned {
- 	std::atomic<CFTimeInterval> _gpuStart;
+@@ -1965,6 +1968,7 @@ @implementation RgfxCmdBuffer {
  	std::atomic<CFTimeInterval> _gpuEnd;
  	NSError *_cbError;
+ 	std::atomic<bool> _attachmentTransferFailed;
 +	std::atomic<bool> _unsupportedViewportTransform;
  	// The handlers, added until the commit, which `_handlersLock` orders them against: once
  	// committed, the lists are only read, by the thread that delivers.
  	std::mutex _handlersLock;
-@@ -2125,6 +2129,7 @@ enum RgfxStage : unsigned {
- 		cb->_retained = retained;
+@@ -2128,6 +2132,7 @@ + (instancetype)commandBufferForQueue:(RgfxCommandQueue *)queue
  		cb->_ring = ring;
  		cb->_status.store(MTLCommandBufferStatusNotEnqueued);
+ 		cb->_attachmentTransferFailed.store(false);
 +		cb->_unsupportedViewportTransform.store(false);
  		cb->_completedHandlers = [NSMutableArray array];
  		cb->_scheduledHandlers = [NSMutableArray array];
  		cb->_completedWaiters = [NSMutableArray array];
-@@ -2581,6 +2586,20 @@ enum RgfxStage : unsigned {
+@@ -2588,6 +2593,20 @@ - (void)rgfxPost
  {
  	[self rgfxNoteStage:kRgfxStageSubmitToKernel];
  	RgfxCommandQueue *queue = _queue;
@@ -78,7 +78,7 @@ index 0ecad282b9c7b943bca847ec1b30bb16a0343d9f..87b0d31480e56285182ef5142ce75543
  	// The device stopped (its queue's reader was stopped, RgfxReplyReader::stop): nothing goes on
  	// the ring, which may be gone from the process with the context's window, and nothing of its
  	// surfaces is named. It fails here, as a buffer behind a create the stopped device never took
-@@ -2822,6 +2841,8 @@ enum RgfxStage : unsigned {
+@@ -2829,6 +2848,8 @@ - (void)rgfxPost
  // would be done with goes back here, and its handlers run off the committing thread.
  - (void)rgfxFailUnposted:(NSInteger)code
  {
@@ -87,7 +87,7 @@ index 0ecad282b9c7b943bca847ec1b30bb16a0343d9f..87b0d31480e56285182ef5142ce75543
  	RgfxCbComplete failed = {};
  	failed.header.type = RGFX_EVT_CB_COMPLETE;
  	failed.cb_obj_id = [self rgfxObjId];
-@@ -3617,16 +3638,21 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+@@ -3628,16 +3649,21 @@ - (void)rgfxPresent:(id<MTLDrawable>)drawable with:(void (^)(id<MTLDrawable>))pr
  		return;
  	RgfxCommandQueue *queue = _queue;
  	[queue rgfxNotePresents];
@@ -111,19 +111,18 @@ index 0ecad282b9c7b943bca847ec1b30bb16a0343d9f..87b0d31480e56285182ef5142ce75543
  	}];
  }
  
-@@ -3674,6 +3700,11 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
- 		return MTLCommandBufferStatusScheduled;
- 	return status;
+@@ -3689,6 +3715,10 @@ - (void)rgfxNoteAttachmentTransferFailure
+ {
+ 	_attachmentTransferFailed.store(true, std::memory_order_release);
  }
 +- (void)rgfxNoteUnsupportedViewportTransform
 +{
 +	_unsupportedViewportTransform.store(true, std::memory_order_release);
 +}
-+
+ 
  - (NSError *)error
  {
- 	return _cbError;
-@@ -4570,13 +4601,15 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4587,13 +4617,15 @@ - (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState
  	_enc->renderSetDepthStencilState(rgfxNamed(_enc, depthStencilState));
  }
  // cameracaptured sends this SPI on iOS (#2825). The Vulkan host accepts the
@@ -156,10 +155,10 @@ index 735ade61e1a548e971b398a0e1b423dd4df9fcad..a2bdf243449df6fde609a16b09e8e052
  useResidencySets:count: partial %x86-residency
  useResourceGroup:usage:stages: absent %spi-neither
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index 663ee6af94e4d9745b42bf5069e47a0775353554..86ad08f813be7afc1c41b2a3d0667f009d2b3040 100644
+index a6759e307df4e50ebd402f5f2606f39c8b102542..c22beb9f3fa8d800d12a77c3cea80540204dfa28 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
-@@ -12239,8 +12239,6 @@ void test_command_graph()
+@@ -12259,8 +12259,6 @@ RgfxRingWriter submitWriter(submit.base(), submit.dataSize, /*ring_id*/ 1, TestR
  	SEL transform = NSSelectorFromString(@"setViewportTransformEnabled:");
  	CHECK([renc respondsToSelector:transform]);
  	auto setTransform = (void (*)(id, SEL, BOOL))objc_msgSend;
@@ -168,7 +167,7 @@ index 663ee6af94e4d9745b42bf5069e47a0775353554..86ad08f813be7afc1c41b2a3d0667f00
  	setTransform(renc, transform, YES);
  	SEL alphaTest = NSSelectorFromString(@"setAlphaTestReferenceValue:");
  	CHECK([renc respondsToSelector:alphaTest]);
-@@ -13400,6 +13398,144 @@ struct QueueFixture {
+@@ -13420,6 +13418,144 @@ uint64_t nextSeqno()
  	}
  };
  
@@ -313,7 +312,7 @@ index 663ee6af94e4d9745b42bf5069e47a0775353554..86ad08f813be7afc1c41b2a3d0667f00
  // A command buffer's event ops go in its stream between its encoders, in order, each naming
  // its event and value, an event and a shared event alike; one naming an event no device of
  // ours made is not carried.
-@@ -25930,6 +26066,11 @@ void test_separate_depth_stencil_transfers()
+@@ -26183,6 +26319,11 @@ void test_separate_depth_stencil_failures()
  int main(int argc, char **argv)
  {
  	g_self = argv[0];
@@ -325,7 +324,7 @@ index 663ee6af94e4d9745b42bf5069e47a0775353554..86ad08f813be7afc1c41b2a3d0667f00
  	if (argc == 3 && std::strcmp(argv[1], "--dies") == 0)
  		return dies_case(argv[2]);
  	if (argc == 2 && std::strcmp(argv[1], "--log-line") == 0) {
-@@ -26072,6 +26213,7 @@ int main(int argc, char **argv)
+@@ -26325,6 +26466,7 @@ int main(int argc, char **argv)
  		test_library_members_as_metal();
  		test_library_type_and_install_name();
  		test_command_graph();

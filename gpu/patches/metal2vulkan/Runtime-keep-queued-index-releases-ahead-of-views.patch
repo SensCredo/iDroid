@@ -28,10 +28,10 @@ Signed-off-by: iwyxdxl <iwyxdxl@gmail.com>
  4 files changed, 112 insertions(+), 32 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 0dd3441248ca1dd078ebd90de5277584e16fbd69..b4bb29c03c2900d9e1d0fe5f11488504b0b84829 100644
+index 3d9d7db17c95a50797f3d0e2631200cc19abe2ef..9f225d7d69b28e24fb6c682ccb4042f32b5cd2c0 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -1295,6 +1295,9 @@ struct State {
+@@ -1369,6 +1369,9 @@ struct State {
      /// place in the commit order its mark was noted at ([`Mark`]), in the order of those, for the
      /// block-maker thread to hand to the reaper ([`Pool::release`]).
      held: VecDeque<((Free, u64), Wait)>,
@@ -41,7 +41,7 @@ index 0dd3441248ca1dd078ebd90de5277584e16fbd69..b4bb29c03c2900d9e1d0fe5f11488504
      /// Per class, the block-maker thread could not make the last allocation it tried. It tries
      /// again after the class's next take or give-back.
      failed: [bool; 2],
-@@ -1518,6 +1521,7 @@ impl Pool {
+@@ -1600,6 +1603,7 @@ impl Pool {
                  owned: VecDeque::new(),
                  loose: VecDeque::new(),
                  held: VecDeque::new(),
@@ -49,7 +49,7 @@ index 0dd3441248ca1dd078ebd90de5277584e16fbd69..b4bb29c03c2900d9e1d0fe5f11488504
                  failed: [false, false],
                  limited: [None, None],
                  freed_at: [0, 0],
-@@ -1828,7 +1832,7 @@ impl Pool {
+@@ -1910,7 +1914,7 @@ impl Pool {
              return crate::reaper::free(core, object);
          }
          let mut state = self.lock();
@@ -58,7 +58,7 @@ index 0dd3441248ca1dd078ebd90de5277584e16fbd69..b4bb29c03c2900d9e1d0fe5f11488504
              drop(state);
              return core.reaper.give(Job::Free(object));
          }
-@@ -3110,6 +3114,7 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -3262,6 +3266,7 @@ pub(crate) fn run(core: Arc<Core>) {
                  }
                  core.counters.fall(Gauge::ReleasesWaiting);
                  state = pool.lock();
@@ -66,7 +66,7 @@ index 0dd3441248ca1dd078ebd90de5277584e16fbd69..b4bb29c03c2900d9e1d0fe5f11488504
                  break 'given true;
              }
              let own;
-@@ -3318,6 +3323,10 @@ fn ripe<'a, T>(
+@@ -3470,6 +3475,10 @@ fn ripe<'a, T>(
          state.set_behind(&core.counters, slot, 0);
          return (state, None);
      };
@@ -77,7 +77,7 @@ index 0dd3441248ca1dd078ebd90de5277584e16fbd69..b4bb29c03c2900d9e1d0fe5f11488504
      let free = (slot == OWNED).then(|| state.free_begin(&core.pool.counters));
      core.pool.awaiting.store(true, Ordering::SeqCst);
      drop(state);
-@@ -3337,6 +3346,9 @@ fn ripe<'a, T>(
+@@ -3489,6 +3498,9 @@ fn ripe<'a, T>(
      if slot == HELD && items.front().is_some_and(before) {
          let at = items.partition_point(before);
          items.insert(at, (item, wait));
@@ -87,7 +87,7 @@ index 0dd3441248ca1dd078ebd90de5277584e16fbd69..b4bb29c03c2900d9e1d0fe5f11488504
          return (state, None);
      }
      if over {
-@@ -3349,6 +3361,9 @@ fn ripe<'a, T>(
+@@ -3501,6 +3513,9 @@ fn ripe<'a, T>(
          state.free_end(&core.pool.counters, id);
          core.pool.changed.notify_all();
      }

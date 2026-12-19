@@ -283,6 +283,25 @@ int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out =
   return at_path(dirfd, g, follow, host_out, guest_out, no_link_anywhere);
 }
 
+// The xsecurity of a *_extended call: a kauth_filesec in the guest's memory (darwin.h,
+// filesec_size), or none at 0. XNU's kauth_copyinfilesec reads it whole before the call does
+// anything else: EFAULT where it cannot be read, EINVAL where it is not one. The ACL is not
+// kept: no file here has one (open_extended, stat64_extended).
+int copy_in_filesec(uint64_t addr) {
+  if (!addr) return 0;
+  uint8_t header[d::kFilesecHeader];
+  if (!copy_in(header, addr, sizeof header)) return d::EFAULT_;
+  uint32_t magic, count;
+  memcpy(&magic, header, 4);
+  memcpy(&count, header + 36, 4);
+  const size_t whole = d::filesec_size(magic, count);
+  if (!whole) return d::EINVAL_;
+  uint8_t entry[d::kAclEntrySize];
+  for (size_t off = d::kFilesecHeader; off < whole; off += sizeof entry)
+    if (!copy_in(entry, addr + off, sizeof entry)) return d::EFAULT_;
+  return 0;
+}
+
 // A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
 // ENAMETOOLONG where it does not end within MAXPATHLEN (1024). `out` holds that many bytes.
 constexpr size_t kDarwinPathMax = 1024;
@@ -448,9 +467,9 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
       d::get_guest_crtime(src, -1, false, &sec, &nsec);  // leaves them where none is recorded
       d::set_guest_crtime(dst, -1, sec, nsec, false);
     }
-    uint32_t gperms = guest.st_mode & 07777;
-    uint32_t hperms = (st.st_mode & 07777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
-    if (gperms != hperms) d::set_guest_mode(dst, -1, gperms, false);
+    // The copy was made through the host, under the caller's umask; a clone keeps the
+    // source's mode whatever the umask, so it is set, not compared with what was asked for.
+    d::set_guest_mode(dst, -1, guest.st_mode & 07777, false);
     uint32_t fl = d::get_guest_flags(src, -1, false);
     if (d::g_macos_ssv) fl &= ~d::UF_TRACKED_;  // A copy has no claim on the source's versions.
     if (fl) d::set_guest_flags(dst, -1, fl, false);
@@ -1163,24 +1182,21 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
       case 0x20000: memcpy(&new_mode, p, 4); has_mode = mode_given = true; break;  // ATTR_CMN_ACCESSMASK
       case 0x40000: memcpy(&new_flags, p, 4); has_flags = true; break;  // ATTR_CMN_FLAGS
       case 0x400000: {  // ATTR_CMN_EXTENDED_SECURITY
-        // A reference to a kauth_filesec (sys/kauth.h: a magic, the owner's and the group's
-        // 16-byte ids, then the ACL: a count, flags, entries of 24 bytes; a count of -1 is
-        // no ACL, and no entries: the reference's length is that of the whole, a length up
-        // to the count is refused, tests/abi/setattrlist.c). XNU takes none that is not
-        // whole, and neither does this, though the ACL itself is not kept.
+        // A reference to a kauth_filesec (darwin.h, filesec_size): the reference's length is
+        // that of the whole, a length up to the count is refused (tests/abi/setattrlist.c).
+        // XNU takes none that is not whole, and neither does this, though the ACL itself is
+        // not kept.
         int32_t ref_off;
         uint32_t ref_len, magic, count;
         memcpy(&ref_off, p, 4);
         memcpy(&ref_len, p + 4, 4);
         // The data is after its reference: an offset back is refused, wherever it leads.
         int64_t start = static_cast<int64_t>(p - data) + ref_off;
-        if (ref_off < 0 || start + 44 > static_cast<int64_t>(size)) return Sys::fail(d::EINVAL_);
+        if (ref_off < 0 || start + static_cast<int64_t>(d::kFilesecHeader) > static_cast<int64_t>(size)) return Sys::fail(d::EINVAL_);
         memcpy(&magic, data + start, 4);
         memcpy(&count, data + start + 36, 4);
-        const bool no_acl = count == 0xffffffffu;
-        uint64_t whole = 44 + (no_acl ? 0 : static_cast<uint64_t>(count) * 24);
-        if (magic != 0x012cc16du || (!no_acl && count > 128) || whole != ref_len ||
-            static_cast<uint64_t>(start) + whole > size)
+        const uint64_t whole = d::filesec_size(magic, count);
+        if (!whole || whole != ref_len || static_cast<uint64_t>(start) + whole > size)
           return Sys::fail(d::EINVAL_);
         dropped |= 1u << b;
         break;
@@ -2329,13 +2345,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
     }
-    case B_mkdir: case B_mkdirat: {
+    case B_mkdir: case B_mkdirat: case B_mkdir_extended: {
+      // mkdir_extended(path, uid, gid, mode, xsecurity), Finder's (mkdirx_np) for each folder
+      // it copies: XNU only audits uid and gid, as a new directory is its creator's, and
+      // takes the ACL xsecurity carries, which is checked here and not kept: a mkdir.
       bool isat = n == B_mkdirat;
+      if (n == B_mkdir_extended && (e = copy_in_filesec(a[4]))) { *out = Sys::fail(e); return true; }
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);  // checked and made with no attach placing a volume between
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      uint32_t want = static_cast<uint32_t>(a[isat ? 2 : 1]) & 07777;
+      uint32_t want = static_cast<uint32_t>(a[isat ? 2 : n == B_mkdir_extended ? 3 : 1]) & 07777;
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
       d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
@@ -2764,13 +2784,19 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_getdtablesize: *out = Sys::ok(1000); return true;
-    case B_umask: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
-    case B_mkfifo: {
+    // umask_extended(newmask, xsecurity): XNU sets the mask and does not look at xsecurity, so
+    // not even a filesec of another magic fails it. mkfifo_extended(path, uid, gid, mode,
+    // xsecurity): as mkdir_extended, the ACL is checked and not kept, uid and gid only audited.
+    case B_umask: case B_umask_extended:
+      *out = Sys::ok(umask(static_cast<mode_t>(a[0])));
+      return true;
+    case B_mkfifo: case B_mkfifo_extended: {
+      if (n == B_mkfifo_extended && (e = copy_in_filesec(a[4]))) { *out = Sys::fail(e); return true; }
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      *out = host(mkfifo(hp, static_cast<mode_t>(a[1])));
+      *out = host(mkfifo(hp, static_cast<mode_t>(a[n == B_mkfifo_extended ? 3 : 1])));
       return true;
     }
     case B_pathconf: case B_fpathconf: {

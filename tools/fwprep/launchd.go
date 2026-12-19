@@ -19,7 +19,19 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v33\n"
+const launchdPruneVersion = "p1-2-v34\n"
+
+// Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
+// private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
+// computer-side root unpacked without it), /System/Cryptexes/App dangles: launchd spawns
+// xpcproxy, xpcproxy exits 78 (EX_CONFIG), and launchd leaves the MachService port open on
+// an EVFILT_VNODE watcher that never fires, hanging XPC clients such as TikTok's
+// ASAuthorizationController indefinitely. Omit these jobs while the App cryptex is absent
+// and restore them from launchd.plist.orig once it is installed.
+const (
+	appCryptexPrefix   = "/System/Cryptexes/App/"
+	appCryptexSentinel = "private/preboot/Cryptexes/App/usr/libexec/AuthenticationServicesAgent"
+)
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -552,6 +564,37 @@ func binaryLaunchdJobs(path string) (map[string]any, bool) {
 	return jobs, ok
 }
 
+func hasAppCryptex(root string) bool {
+	_, err := os.Stat(filepath.Join(root, appCryptexSentinel))
+	return err == nil
+}
+
+func launchdPruneStamp(root string) string {
+	if !isWatch(root) && !hasAppCryptex(root) {
+		return strings.TrimSuffix(launchdPruneVersion, "\n") + "-noapp\n"
+	}
+	return launchdPruneVersion
+}
+
+func jobProgram(job map[string]any) string {
+	if p, ok := job["Program"].(string); ok && p != "" {
+		return p
+	}
+	switch args := job["ProgramArguments"].(type) {
+	case []any:
+		if len(args) > 0 {
+			if p, ok := args[0].(string); ok {
+				return p
+			}
+		}
+	case []string:
+		if len(args) > 0 {
+			return args[0]
+		}
+	}
+	return ""
+}
+
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
 // cache) from a preserved .orig copy: core daemons stay untouched, disabled daemons are
 // removed from LaunchDaemons (so launchd never registers their MachServices or spawns them
@@ -574,8 +617,10 @@ func pruneLaunchdCache(root string) error {
 	if stampErr != nil && !os.IsNotExist(stampErr) {
 		return fmt.Errorf("read .launchd.pruned: %w", stampErr)
 	}
-	current := stampErr == nil && string(stamp) == launchdPruneVersion
 	watch := isWatch(root)
+	appCryptex := watch || hasAppCryptex(root)
+	wantStamp := launchdPruneStamp(root)
+	current := stampErr == nil && string(stamp) == wantStamp
 	if origErr == nil {
 		if current {
 			if jobs, ok := binaryLaunchdJobs(cachePath); ok && (watch || hasNativeJobs(jobs)) {
@@ -622,7 +667,7 @@ func pruneLaunchdCache(root string) error {
 		return origErr
 	}
 
-	pruneLaunchdDocFor(doc, watch)
+	pruneLaunchdDocWith(doc, watch, appCryptex)
 	if jobs, ok := doc["LaunchDaemons"].(map[string]any); origErr == nil && !watch && (!ok || !hasNativeJobs(jobs)) {
 		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
 	}
@@ -644,7 +689,7 @@ func pruneLaunchdCache(root string) error {
 			_ = writeFileAtomic(filepath.Join(xpcDir, ".launchd.own"), []byte(ownJobsStamp(root, st)))
 		}
 	}
-	return writeFileAtomic(stampPath, []byte(launchdPruneVersion))
+	return writeFileAtomic(stampPath, []byte(wantStamp))
 }
 
 // On a watch the system application is Carousel, and the daemons that keep a phone in
@@ -711,9 +756,11 @@ func disabledLabels(watch bool) []string {
 	return append(out, accountServiceLabels...)
 }
 
-func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocFor(doc, false) }
+func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocWith(doc, false, true) }
 
-func pruneLaunchdDocFor(doc map[string]any, watch bool) {
+func pruneLaunchdDocFor(doc map[string]any, watch bool) { pruneLaunchdDocWith(doc, watch, true) }
+
+func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex bool) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
 		for _, l := range disabledLabels(watch) {
@@ -728,7 +775,7 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 			if launchdCoreKeepLabels[label] || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) {
 				continue
 			}
-			if disabled[label] {
+			if disabled[label] || (!watch && !appCryptex && strings.HasPrefix(jobProgram(job), appCryptexPrefix)) {
 				delete(lds, key)
 				continue
 			}
@@ -892,8 +939,12 @@ func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
+	islandFill := fl.String("island-fill", "", "yes or no: draw the idle Dynamic Island pill in SpringBoard; empty: leave it")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
+		usage()
+	}
+	if *islandFill != "" && *islandFill != "yes" && *islandFill != "no" {
 		usage()
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
@@ -952,6 +1003,11 @@ func jobCmd(args []string) (result error) {
 	// of the tweaks there are now, and a boot must not go by the one of an earlier boot.
 	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
+	}
+	if !isWatch(*root) && *islandFill != "" {
+		if err := syncSpringBoardIslandFill(*root, *islandFill == "yes"); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set Dynamic Island fill: %v\n", err)
+		}
 	}
 	// The packages' IOKit services too, before what may fail: a boot without packages has
 	// none, nor any of the firmware's jobs such a service brought back.

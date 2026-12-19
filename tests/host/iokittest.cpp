@@ -102,6 +102,7 @@ static bool g_test_mac = false;
 namespace identity {
 unsigned display_scale() { return 2; }
 bool mac() { return g_test_mac; }
+bool phone() { return !g_test_mac; }
 const Identity& get() {
   static Identity i;
   return i;
@@ -228,6 +229,7 @@ void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
 void brightness(uint32_t) {}
+void color_matrix(const float[9]) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
 static void (*g_changed_hook)() = nullptr;
@@ -1753,6 +1755,18 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  // The device tree's /product, as the iPhone 14's has it: a notch, no island.
+  Val product = Val::dictOf({
+      {"name", Val("product")},
+      {"class", Val("IOService")},
+      {"chain", Val::arrOf({Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(14)},
+      {"planes", Val(2)},
+      {"props", Val::dictOf({
+          {"artwork-device-subtype", Val::data(std::string("\xe4\x09\0\0", 4))},  // 2532
+      })},
+      {"children", Val::arrOf({})},
+  });
   Val dtRoot = Val::dictOf({
       {"name", Val("device-tree")},
       {"class", Val("IOService")},
@@ -1762,7 +1776,7 @@ int main() {
       {"props", Val::dictOf({
           {"name", Val::data(std::string("device-tree\0", 12))},
       })},
-      {"children", Val::arrOf({})},
+      {"children", Val::arrOf({product})},
   });
   Val surfaceRoot = Val::dictOf({
       {"name", Val("IOSurfaceRoot")},
@@ -1869,6 +1883,39 @@ int main() {
     expect(excluded ? "camera excluded" : "camera accelerated",
            child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
+  // --dynamic-island: /product says it has an island, with the shape of the island iPhone
+  // nearest the panel (an iPhone 15's 393 x 852 pt at 2x: subtype 2556, 55 pt corners).
+  // Without it, /product stays the notch's (the parent's registry, below).
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      iokit::g_dynamic_island = true;
+      iokit::g_panel_width = 786;
+      iokit::g_panel_height = 1704;
+      std::string match;
+      putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
+      const uint64_t node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+      expect("find product", node != ~0ull, 1);
+      std::string reply;
+      for (auto [key, want] : {std::pair<const char*, std::string>{"island-notch-location", std::string("\1\0\0\0", 4)},
+                               {"artwork-device-subtype", std::string("\xfc\x09\0\0", 4)},
+                               {"display-corner-radius", std::string("\x6e\0\0\0\2\0\0\0", 8)}}) {
+        std::string ask_key;
+        putCStr(ask_key, key);
+        put32(ask_key, 16);
+        expect(key, ask(2812, static_cast<uint32_t>(node), ask_key, &reply), 0);
+        if (reply.size() < 4 + want.size() || u32At(reply, 0) != want.size() || reply.substr(4, want.size()) != want) {
+          printf("FAIL island %s\n", key);
+          ++failures;
+        }
+      }
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("island product", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
 
   // Run before the parent's first IOKit call so these threads race on load().
   pthread_t threads[kThreads];
@@ -1937,6 +1984,16 @@ int main() {
   putCStr(miss, "Missing");
   put32(miss, 16);
   expect("get_property_bytes missing", ask(2812, 1, miss), kIOReturnNoResources);
+  {
+    std::string match;
+    putCStr(match, "<dict><key>IONameMatch</key><string>product</string></dict>");
+    const uint64_t node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+    std::string island;
+    putCStr(island, "island-notch-location");
+    put32(island, 16);
+    expect("no island without --dynamic-island",
+           ask(2812, static_cast<uint32_t>(node), island), kIOReturnNoResources);
+  }
   std::string text;
   putCStr(text, "Text");
   put32(text, 2);

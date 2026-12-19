@@ -76,6 +76,7 @@ Runtime-lay-textures-over-host-memory-in-place-via-D.patch
 PencilKit-split-instanced-and-TRIANGLE_STRIP-framebu.patch
 Adreno-drain-queue-after-compute-buffer-writes-so-BD.patch
 Fall-back-to-shader-blend-for-32-bit-float-targets-w.patch
+Runtime-recheck-texture-reuse-and-stop-before-a-make.patch
 Runtime-allow-swizzled-render-target-textures.patch
 Raster-order-groups-unordered-where-a-small-floor-ho.patch
 Keep-the-ordered-input-variant-where-the-bare-one-ne.patch

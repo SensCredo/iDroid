@@ -229,11 +229,6 @@
     <string name="stop_on_remove">Выключать iOS при смахивании</string>
     <string name="stop_on_remove_detail">Смахивание iPhone из списка недавних приложений Android завершает этот сеанс. Несохранённые данные могут быть потеряны. Переход на главный экран оставляет систему работать.</string>
     <string name="settings_pip_off">Сворачивать %1$s в фон при переходе на главный экран Android</string>
-    <string name="settings_island">Вырез вверху экрана</string>
-    <string name="settings_island_off">Выкл.</string>
-    <string name="settings_island_island">Dynamic Island</string>
-    <string name="settings_island_notch">Вырез</string>
-    <string name="settings_island_note">Меняет только внешний вид: поверх панели отображается вырез или Dynamic Island. Безопасные области экрана в гостевой системе и взаимодействие с Dynamic Island не меняются.</string>
     <string name="settings_watch_charger">Apple Watch на зарядке</string>
     <string name="settings_watch_charger_on">Заряжается вместе с этим телефоном и показывает Ночной режим в покое</string>
     <string name="settings_watch_charger_off">На запястье, работает от батареи</string>

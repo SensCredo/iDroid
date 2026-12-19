@@ -33,7 +33,7 @@ func TestUpgradeLaunchdSource(t *testing.T) {
 			if err := writePlist(live, liveDoc); err != nil {
 				t.Fatal(err)
 			}
-			version := launchdPruneVersion
+			version := launchdPruneStamp(root)
 			if kind == "bad-original" || kind == "disabled-original" || kind == "missing-original-old" {
 				version = "p1-2-v28\n"
 			}

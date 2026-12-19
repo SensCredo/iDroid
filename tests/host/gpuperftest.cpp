@@ -550,7 +550,9 @@ void test_frame_thread_names() {
     check(GpuPerf::is_frame_thread(comm), comm);
   }
   for (const char* comm : {"rvg-queue-0", "rvg-queue\n"}) {
-    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kQueue, comm);
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu &&
+              FrameHint::classify_vgpu_role(comm) == FrameHint::VgpuRole::kQueue,
+          comm);
     check(GpuPerf::is_frame_thread(comm), comm);
   }
   for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-event-waits",

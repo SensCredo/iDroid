@@ -1080,6 +1080,9 @@ ThreadHost* thread_prepare() {
   th->can_restart = 0;
   th->thread_port_key = 0;
   th->location_wait = nullptr;
+  th->qos_policy_state = 0;
+  th->nice_delta = INT32_MIN;
+  th->nice_lock = 0;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1108,6 +1111,33 @@ ThreadHost* current_thread() {
   uint64_t sp = reinterpret_cast<uint64_t>(__builtin_frame_address(0));
   auto* th = reinterpret_cast<ThreadHost*>(sp & ~(ThreadHost::kStackSize - 1));
   return th->magic == ThreadHost::kMagic ? th : nullptr;
+}
+
+ThreadHost* self_thread() { return g_tls_th; }
+
+bool thread_with_port(uint32_t port, void (*fn)(ThreadHost* th, void* ctx), void* ctx) {
+  if (!port || !fn) return false;
+  // Confirm `port` is a live kThread send right owned by this task so a foreign task's
+  // thread port or recycled name can never touch a local thread.
+  const uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+  if (!key) return false;
+  auto matches = [&](ThreadHost* th) {
+    const uint64_t k = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    return k ? k == key : __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port;
+  };
+  if (g_tls_th && matches(g_tls_th)) { fn(g_tls_th, ctx); return true; }
+  RetiredHold h;
+  ThreadHost* fallback = nullptr;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th) continue;
+    const uint64_t tk = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    if (tk == key) { fn(th, ctx); return true; }
+    if (!tk && !fallback && __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) fallback = th;
+  }
+  if (!fallback) return false;
+  fn(fallback, ctx);
+  return true;
 }
 
 void log_guest_frames(uint64_t fp) {
@@ -1456,6 +1486,11 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
+  if (sig == SIGILL && si->si_code == ILL_ILLOPC && (m.pc & 3) == 0 && vm::range_in_guest(m.pc, 4)) {
+    uint32_t insn = 0;
+    if (read_guest(m.pc, &insn, sizeof insn))
+      logf("  insn %#010x", insn);
+  }
   for (int i = 0; i < 30; i += 4)
     logf("  x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx", i,
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,

@@ -24,7 +24,7 @@ final class SendToAndroidState {
         if (currentDone == null || currentDone.isEmpty()) return Collections.emptySet();
         Set<String> kept = new HashSet<>();
         for (String k : currentDone) {
-            int nl = k.indexOf('\n');
+            int nl = k.lastIndexOf('\n');
             if (nl < 0) continue;
             String[] parts = k.substring(nl + 1).split(" ");
             if (parts.length == 2) {

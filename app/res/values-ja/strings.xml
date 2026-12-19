@@ -246,11 +246,6 @@
     <string name="stop_on_remove">履歴から削除すると iOS を終了</string>
     <string name="stop_on_remove_detail">Android の履歴から iPhone を削除するとセッションが終了し、未保存の内容が失われる場合があります。ホームに戻るだけなら実行は続きます。</string>
     <string name="settings_pip_off">Android のホームに戻ったとき、%1$s をバックグラウンドに移行します</string>
-    <string name="settings_island">上部の切り欠き</string>
-    <string name="settings_island_off">オフ</string>
-    <string name="settings_island_island">ダイナミックアイランド</string>
-    <string name="settings_island_notch">ノッチ</string>
-    <string name="settings_island_note">見た目のみ: パネル上にノッチまたは Dynamic Island を描画します。ゲストのセーフエリアや Island の操作は変わりません。</string>
     <string name="settings_watch_charger">Watch を充電器に載せる</string>
     <string name="settings_watch_charger_on">この端末に合わせて充電し、放置するとナイトスタンドモードを表示します</string>
     <string name="settings_watch_charger_off">手首に装着中（バッテリー駆動）</string>

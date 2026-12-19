@@ -54,7 +54,7 @@ public final class IosFileTreeTest {
         check(dstDir.isDirectory() || dstDir.mkdirs(), "create dst " + dstDir);
         for (File child : IosFileTree.listChildren(srcBase, rel, docId)) {
             String childRel = rel.isEmpty() ? child.getName() : rel + "/" + child.getName();
-            String childId = docId.endsWith(":") ? docId + child.getName() : docId + "/" + child.getName();
+            String childId = IosFileTree.isRootId(docId) ? docId + child.getName() : docId + "/" + child.getName();
             File dstChild = new File(dstDir, child.getName());
             if (child.isDirectory()) {
                 copyViaListing(srcBase, childRel, childId, dstChild);
@@ -352,6 +352,9 @@ public final class IosFileTreeTest {
     }
 
     public static void main(String[] args) throws Exception {
+        check(IosFileTree.isRootId("phone.files:"), "empty path is the root");
+        check(!IosFileTree.isRootId("phone.files:notes:"), "colon in a file name");
+        check(!IosFileTree.isRootId("phone.files:docs/sub:"), "colon in a nested directory name");
         Path tmp = Files.createTempDirectory("ios-file-tree-test");
         try {
             Path root = tmp.resolve("storage");
@@ -409,6 +412,17 @@ public final class IosFileTreeTest {
                 rejectedLink = true;
             }
             check(rejectedLink, "escaping symlink must be rejected");
+
+            // A folder can be replaced between a parent's listing and the recursive copy.
+            Path drafts = Files.createDirectory(root.resolve("drafts"));
+            String draftsId = "phone.files:drafts";
+            check(IosFileTree.listChildren(root.toFile(), "drafts", draftsId).isEmpty(), "empty folder");
+            Files.delete(drafts);
+            writeText(drafts, "replacement");
+            try {
+                copyViaListing(root.toFile(), "drafts", draftsId, tmp.resolve("moved-drafts").toFile());
+                throw new AssertionError("a failed listing must not complete the copy as an empty folder");
+            } catch (FileNotFoundException expected) { }
 
             // 3. Cross-provider folder move (recursive listChildren copy + delete) preserves all nested dotfiles.
             Path project = root.resolve("vault");

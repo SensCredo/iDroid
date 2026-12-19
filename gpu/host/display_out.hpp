@@ -187,7 +187,7 @@ class DisplayOut {
     AImageReader* discard = next;
     std::vector<AHardwareBuffer*> drop;
     {
-      std::lock_guard<std::mutex> hold(lock_);
+      std::unique_lock<std::mutex> hold(lock_);
       next_reader_ = nullptr;
       if (replaced) {
         discard = reader_;
@@ -196,6 +196,9 @@ class DisplayOut {
         retired_ = false;
         sync_gate_locked();
       }
+      // Wait for any unlocked PanVK acquire-fence poll on the discarded reader to finish
+      // before deleting that reader and its AImage ownership.
+      image_released_.wait(hold, [&] { return panvk_polling_ == 0; });
       drop = take_fallback_buffers_locked(discard);
     }
     if (!get_id_) AImageReader_setBufferRemovedListener(discard, nullptr);
@@ -301,14 +304,31 @@ class DisplayOut {
     bool sure = false;
     const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure);
     // PanVK's acquire fence is not always signalled cleanly across MediaTek SurfaceFlinger;
-    // wait here and publish without a fence only once the fence has signalled.
+    // wait here without holding lock_ so release-fence feedback and presents stay unblocked,
+    // then publish without a fence only once the fence has signalled. Use a 500 ms monotonic
+    // deadline so heavy 3D frames on 2-core Mali-G57 do not drop while wedged fences still time out.
     if (panvk_ && fence >= 0) {
+      ++panvk_polling_;
+      hold.unlock();
+      constexpr auto kPanvkFenceTimeout = std::chrono::milliseconds(500);
+      const auto deadline = std::chrono::steady_clock::now() + kPanvkFenceTimeout;
       pollfd p = {fence, POLLIN, 0};
-      int waited;
-      do {
+      int waited = 0;
+      for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          waited = 0;
+          break;
+        }
+        const auto rem = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
         p.revents = 0;
-        waited = poll(&p, 1, 200);
-      } while (waited < 0 && errno == EINTR);
+        waited = poll(&p, 1, static_cast<int>(rem.count()));
+        if (waited < 0 && errno == EINTR) continue;
+        break;
+      }
+      hold.lock();
+      --panvk_polling_;
+      image_released_.notify_all();
       if (waited <= 0 || !(p.revents & POLLIN)) {
         if (++failures_ <= 5) say_("the display: PanVK acquire fence did not signal (%d)", waited);
         AImage_deleteAsync(image, fence);
@@ -317,6 +337,11 @@ class DisplayOut {
       }
       close(fence);
       fence = -1;
+      if (source != next_reader_ && (source != reader_ || retired_)) {
+        AImage_deleteAsync(image, fence);
+        ++dropped_;
+        return;
+      }
     }
     AHardwareBuffer* buffer = nullptr;
     if (link_ < 0 || !showing_ || hidden_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
@@ -633,4 +658,5 @@ class DisplayOut {
   std::condition_variable shown_changed_;
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
+  int panvk_polling_ = 0;
 };

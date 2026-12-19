@@ -117,28 +117,68 @@ public class GpuDriverTest {
         checkAttempt(recovered.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
     }
 
+    private static List<String> turnipArgs(Gpu.TurnipMode mode) {
+        switch (mode) {
+            case SAFE: return Arrays.asList("--env", "TU_DEBUG=noubwc");
+            case UBWC_HINT: return Arrays.asList("--env", "TU_DEBUG=",
+                    "--env", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1");
+            case UBWC: return Arrays.asList("--env", "TU_DEBUG=");
+            case SYSMEM: return Arrays.asList("--env", "TU_DEBUG=sysmem,noubwc");
+            default: throw new AssertionError("unrecognized Turnip policy: " + mode);
+        }
+    }
+
+    private static void checkDriverPolicy() {
+        File host = new File("libs", Gpu.HOST);
+        for (Gpu.TurnipMode mode : Gpu.TurnipMode.values()) {
+            Gpu.DriverPolicy policy = new Gpu.DriverPolicy(Device.WATCH, Gpu.DriverMode.AUTO, mode, false);
+            Gpu.DriverPolicy next = new Gpu.DriverPolicy(Device.PHONE, Gpu.DriverMode.SYSTEM,
+                    Gpu.TurnipMode.values()[(mode.ordinal() + 1) % Gpu.TurnipMode.values().length], true);
+            List<Gpu.Attempt> order = Gpu.attempts(policy.device,
+                    Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK), true, policy.appsOnly);
+            boolean sawTurnip = false;
+            for (Gpu.Attempt attempt : order) {
+                if (attempt.driver != Gpu.Driver.TURNIP) continue;
+                sawTurnip = true;
+                List<String> cmd = attempt.command("libs", host, policy.turnip);
+                int first = cmd.indexOf("--env");
+                int end = cmd.indexOf("--driver");
+                if (first < 0 || end < first + 2 || !cmd.subList(first + 2, end).equals(turnipArgs(mode)))
+                    throw new AssertionError("unexpected Turnip policy for " + mode + ": " + cmd);
+            }
+            if (!sawTurnip) throw new AssertionError("missing Turnip attempt");
+            if (policy.device != Device.WATCH || policy.driver != Gpu.DriverMode.AUTO || policy.appsOnly
+                    || policy.turnip != mode || next.device != Device.PHONE)
+                throw new AssertionError("a later policy altered the current operation");
+        }
+    }
+
     private static void checkAdapterCompositor(File home, File log) throws Exception {
+        Gpu.DriverPolicy policy = new Gpu.DriverPolicy(Device.PHONE, Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, home);
         Gpu.Attempt adapter = new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        if (adapter.effectiveProbe(Device.PHONE, home, log, 0) != Gpu.Probe.APPS)
+        if (adapter.effectiveProbe(Device.PHONE, policy.appsOnly, log, 0) != Gpu.Probe.APPS)
             throw new AssertionError("missing log must keep apps only");
         Files.write(log.toPath(), Arrays.asList("ordered attachment access bridged"));
-        if (adapter.effectiveProbe(Device.PHONE, home, log, 0) != Gpu.Probe.YES)
+        if (adapter.effectiveProbe(Device.PHONE, policy.appsOnly, log, 0) != Gpu.Probe.YES)
             throw new AssertionError("bridged adapter must enable phone compositing");
         long from = log.length();
         Files.write(log.toPath(), Arrays.asList("other probe"), java.nio.file.StandardOpenOption.APPEND);
-        if (adapter.effectiveProbe(Device.PHONE, home, log, from) != Gpu.Probe.APPS)
+        if (adapter.effectiveProbe(Device.PHONE, policy.appsOnly, log, from) != Gpu.Probe.APPS)
             throw new AssertionError("a previous attempt's capability must not promote the current one");
-        if (adapter.effectiveProbe(Device.PAD, home, log, 0) != Gpu.Probe.APPS
-                || adapter.effectiveProbe(Device.WATCH, home, log, 0) != Gpu.Probe.APPS)
+        if (adapter.effectiveProbe(Device.PAD, policy.appsOnly, log, 0) != Gpu.Probe.APPS
+                || adapter.effectiveProbe(Device.WATCH, policy.appsOnly, log, 0) != Gpu.Probe.APPS)
             throw new AssertionError("adapter promotion is for phones");
         Gpu.Attempt unadapted = new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
-        if (unadapted.effectiveProbe(Device.PHONE, home, log, 0) != Gpu.Probe.APPS)
+        if (unadapted.effectiveProbe(Device.PHONE, policy.appsOnly, log, 0) != Gpu.Probe.APPS)
             throw new AssertionError("unadapted attempt must keep apps only");
         File appsOnly = new File(home, "gpu-apps-only");
         Files.createFile(appsOnly.toPath());
         try {
-            if (adapter.effectiveProbe(Device.PHONE, home, log, 0) != Gpu.Probe.APPS)
-                throw new AssertionError("apps-only override must be respected");
+            if (adapter.effectiveProbe(policy.device, policy.appsOnly, log, 0) != Gpu.Probe.YES)
+                throw new AssertionError("changing the marker must not change an active probe");
+            Gpu.DriverPolicy next = new Gpu.DriverPolicy(policy.device, policy.driver, policy.turnip, home);
+            if (adapter.effectiveProbe(next.device, next.appsOnly, log, 0) != Gpu.Probe.APPS)
+                throw new AssertionError("apps-only override must be respected on the next probe");
         } finally {
             Files.delete(appsOnly.toPath());
             Files.delete(log.toPath());
@@ -294,6 +334,7 @@ public class GpuDriverTest {
     }
 
     public static void main(String[] args) throws Exception {
+        checkDriverPolicy();
         checkAttempts();
         checkDriverOrder();
         checkRenderBoxGpu();

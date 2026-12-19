@@ -90,6 +90,8 @@ constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kTimeSampleMagic = 0x53544449;  // 'IDTS'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kCursorOptInMagic = 0x55434449;  // 'IDCU'
+constexpr uint32_t kColorMatrixMagic = 0x58434449;  // 'IDCX': then 9 floats, row-major, linear light
+constexpr uint32_t kColorOptInMagic = 0x4f434449;   // 'IDCO'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kStylusAttrMagic = 0x41504449;    // 'IDPA'
@@ -135,6 +137,8 @@ uint32_t g_cursor_w = 0, g_cursor_h = 0;  // under g_lock
 std::vector<uint8_t> g_cursor_rgba;  // under g_lock
 uint32_t g_cursor_pos_seq = 0;  // under g_lock
 uint32_t g_cursor_pos_hdr[3] = {};  // under g_lock
+uint32_t g_color_seq = 0;  // under g_lock; 0 until the display is given a colour matrix
+float g_color_matrix[9] = {};  // under g_lock
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
@@ -142,6 +146,7 @@ struct PanelClient {
   bool sample_clock = false;  // a client on another clock asked for a time sample
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
+  bool wants_color = false;  // opted into 'IDCX' via 'IDCO' (under g_lock)
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
@@ -289,6 +294,12 @@ void* touch_main(void* arg) {
       pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
+    } else if (magic == kColorOptInMagic) {
+      pthread_mutex_lock(&g_lock);
+      client->wants_color = w[0] != 0;
+      pthread_cond_broadcast(&g_cond);
+      pthread_mutex_unlock(&g_lock);
+      continue;
     } else {
       break;
     }
@@ -420,6 +431,7 @@ void* serve_client(void* arg) {
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
   uint32_t sent_cursor_img = 0;
   uint32_t sent_cursor_pos = 0;
+  uint32_t sent_color = 0;
   auto sensor_changed = [&]() {
     for (int s = 1; s <= kSensors; ++s)
       if (sent_sensor_us[s] != g_sensor_us[s]) return s;
@@ -433,6 +445,8 @@ void* serve_client(void* arg) {
     int sensor = 0;
     bool cursor_img = false;
     bool cursor_pos_changed = false;
+    bool color_changed = false;
+    float color[9];
     int scan_cap_fps = kMaxFps;
 
     pthread_mutex_lock(&g_lock);
@@ -444,8 +458,9 @@ void* serve_client(void* arg) {
                    g_cursor_img_seq != 0 && sent_cursor_img != g_cursor_img_seq;
       cursor_pos_changed = !gone && !power_changed && !sensor && !cursor_img &&
                            client.wants_cursor && sent_cursor_pos != g_cursor_pos_seq;
+      color_changed = client.wants_color && sent_color != g_color_seq;
       if (gone || power_changed || client.sample_clock || sensor || cursor_img || cursor_pos_changed ||
-          changed_pad() != kGamepads || changed_led() != kKeyboards) break;
+          color_changed || changed_pad() != kGamepads || changed_led() != kKeyboards) break;
 
       if (g_changes == seen) {
         pthread_cond_wait(&g_cond, &g_lock);
@@ -504,6 +519,11 @@ void* serve_client(void* arg) {
       hdr[1] = g_cursor_pos_hdr[0];
       hdr[2] = g_cursor_pos_hdr[1];
       hdr[3] = g_cursor_pos_hdr[2];
+    } else if (color_changed) {
+      sent_color = g_color_seq;
+      hdr[0] = kColorMatrixMagic;
+      hdr[1] = sent_color;
+      memcpy(color, g_color_matrix, sizeof color);
     } else if (unsigned slot = changed_led(); slot < kKeyboards) {
       hdr[0] = kKeyboardLedMagic;
       hdr[1] = slot;
@@ -547,6 +567,7 @@ void* serve_client(void* arg) {
     if (gone) break;
     if (hdr[0] && hdr[0] != kCursorImageMagic) {
       if (!write_all(fd, hdr, sizeof hdr)) break;
+      if (hdr[0] == kColorMatrixMagic && !write_all(fd, color, sizeof color)) break;
       continue;
     }
     if (cursor_img) {
@@ -1975,6 +1996,18 @@ void cursor_image(uint32_t width, uint32_t height, const uint8_t* rgba) {
   g_cursor_rgba.assign(rgba, rgba + bytes);
   ++g_cursor_img_seq;
   pthread_cond_broadcast(&g_cond);
+  pthread_mutex_unlock(&g_lock);
+}
+
+void color_matrix(const float m[9]) {
+  if (!served()) return;
+  start();
+  pthread_mutex_lock(&g_lock);
+  if (g_color_seq == 0 || memcmp(g_color_matrix, m, sizeof g_color_matrix) != 0) {
+    memcpy(g_color_matrix, m, sizeof g_color_matrix);
+    if (++g_color_seq == 0) g_color_seq = 1;
+    pthread_cond_broadcast(&g_cond);
+  }
   pthread_mutex_unlock(&g_lock);
 }
 

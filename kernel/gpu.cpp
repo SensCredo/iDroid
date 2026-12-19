@@ -629,7 +629,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       if (comp)
         threads::qos_nice_compositor();
       else
-        threads::qos_nice_apply(6);
+        threads::qos_nice_apply_if_wired(6);
       const int32_t self_tid = static_cast<int32_t>(syscall(SYS_gettid));
       int32_t expected = 0;
       g_wait_tid.compare_exchange_strong(expected, self_tid, std::memory_order_relaxed);

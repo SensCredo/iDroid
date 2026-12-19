@@ -1658,6 +1658,31 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.spec(sp);
       return 0;
     }
+    case gen::MIG_mach_port_peek: {
+      // (name, trailer_type, request_seqnop, trailer_infopCnt) -> request_seqnop, msg_sizep,
+      // msg_idp, trailer_infopCnt, trailer_infop[cnt]: what a receive would get, left queued.
+      // Chromium's WaitableEvent asks whether its port has a message this way.
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 16) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      struct {
+        uint32_t seqno, size;
+        int32_t id;
+        uint32_t cnt;
+        uint8_t trailer[68];
+      } out{};
+      out.seqno = arg<uint32_t>(rq, 8);
+      out.cnt = std::min<uint32_t>(arg<uint32_t>(rq, 12), sizeof out.trailer);  // MIG's CountInOut
+      int kr = ipc::port_peek(static_cast<int>(rq.kobj_data), rq.kobj_pid, arg<uint32_t>(rq, 0),
+                              arg<uint32_t>(rq, 4), &out.seqno, &out.size, &out.id, out.trailer, &out.cnt);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &out, 16 + ((out.cnt + 3) & ~3u));
+      return 0;
+    }
     case gen::MIG_mach_port_get_context_from_user: {
       // (name) -> context (this task's own ports: another task's names are other ports here)
       if (kind == Kobj::kTask && static_cast<int>(rq.kobj_data) != ipc::current_task()) {
@@ -1755,6 +1780,31 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
       return 0;
     }
+    case gen::MIG_thread_policy_set: {
+      // (flavor, policy_infoCnt, policy_info[policy_infoCnt]) -> RetCode.
+      if (kind != Kobj::kThread || (rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 8) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
+      if (count > qos_nice::kThreadPolicyStateMax || rq.data_size < 8 + 4 * count) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t words[qos_nice::kThreadPolicyStateMax] = {};
+      if (count) memcpy(words, rq.data + 8, 4 * count);
+      const auto act = qos_nice::decode_thread_policy_set(flavor, count, words);
+      if (act.kr == KERN_SUCCESS && act.op != qos_nice::PolicyOp::kNoop) {
+        threads::qos_nice_apply_policy(rq.remote, act);
+        if (act.op == qos_nice::PolicyOp::kSetRealtime ||
+            (act.op == qos_nice::PolicyOp::kSetQos && act.value == qos_nice::kQosUserInteractive)) {
+          if (const int32_t tid = thread_host_tid_port(rq.remote); tid > 0)
+            gpu::register_active_thread_if_wired(tid);
+        }
+      }
+      n = r.simple(act.kr);
+      return 0;
+    }
     case gen::MIG_thread_policy_get: {
       // (flavor, count, get_default) -> policy_info[count], get_default. Policies set
       // are not kept (thread_policy_set is a hint here), so every thread is a timeshare
@@ -1835,37 +1885,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         }
         if (role == 1 || role == 2 || role == 7)  // FOREGROUND, BACKGROUND, DEFAULT
           proc::set_task_role_of_pid(rq.kobj_pid, role);
-      }
-      n = r.simple(KERN_SUCCESS);
-      return 0;
-    }
-    case gen::MIG_thread_policy_set: {
-      // (flavor, count, policy_info[count]) -> KERN_SUCCESS.
-      // Forward time-constraint, QoS, background, and timeshare hints to host niceness and
-      // guest ADPF session registration for threads belonging to this process.
-      if (kind == Kobj::kThread && !(rq.bits & MACH_MSGH_BITS_COMPLEX) && rq.data_size >= 8) {
-        const uint32_t flavor = arg<uint32_t>(rq, 0), cnt = arg<uint32_t>(rq, 4);
-        if (cnt <= 16 && rq.data_size == 8 + 4 * cnt) {
-          const int32_t tid = thread_host_tid_port(rq.remote);
-          if (tid > 0) {
-            if (flavor == 2 || flavor == 10) {
-              // THREAD_TIME_CONSTRAINT(_WITH_PRIORITY)_POLICY: real-time display/render thread.
-              threads::qos_nice_compositor_tid(tid);
-              gpu::register_active_thread_if_wired(tid);
-            } else if (flavor == 9 && cnt >= 1) {
-              // THREAD_QOS_POLICY: word 0 is qos_tier (0..6).
-              const uint32_t qos = arg<uint32_t>(rq, 8);
-              threads::qos_nice_apply_tid(tid, qos);
-              if (qos == 6) gpu::register_active_thread_if_wired(tid);
-            } else if (flavor == 5 && cnt >= 1) {
-              // THREAD_BACKGROUND_POLICY: non-zero priority enters background tier.
-              threads::qos_nice_background_tid(tid, arg<uint32_t>(rq, 8) != 0);
-            } else if (flavor == 1 && cnt >= 1 && arg<uint32_t>(rq, 8) == 1) {
-              // THREAD_EXTENDED_POLICY(timeshare=1): restore default scheduling tier.
-              threads::qos_nice_apply_tid(tid, 0);
-            }
-          }
-        }
       }
       n = r.simple(KERN_SUCCESS);
       return 0;

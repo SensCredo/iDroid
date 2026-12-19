@@ -35,9 +35,10 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
 }
 
 namespace ipc {
-bool peek(uint32_t, uint32_t*, uint32_t*) { return false; }
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) { return 0; }
-void set_ready_hook(uint32_t, ReadyHook, uint64_t) {}
+bool peek(uint32_t, uint32_t*, uint32_t*, uint64_t) { return false; }
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t) { return 0; }
+uint64_t ready_hook_key(uint32_t) { return 1; }
+uint64_t set_ready_hook(uint32_t, ReadyHook, uint64_t) { return 1; }
 void set_ready_batch_hook(ReadyBatchHook) {}
 void clear_ready_hook(uint32_t, uint64_t) {}
 }  // namespace ipc

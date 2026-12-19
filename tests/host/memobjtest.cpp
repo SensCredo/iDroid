@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of memobj remote mappings (kernel/memobj.cpp):
+// Host test of memory entries and remaps (kernel/memobj.cpp, kernel/vm.cpp):
 //  1. Partial deallocation (prefix, suffix, interior hole, and table-full fallback) of a
 //     pending remote mapping preserves surviving pages and their backing offsets.
 //  2. Concurrent first access after a peer thread finishes realization and frees the pending
 //     slot retries once cleanly, while genuine protection faults still return false.
 //  3. Unmapping a realized mapping invalidates completed-retry state immediately.
+//  4. Sparse backing collection, overwrite failure and noexec fallback use real mappings.
 //   scripts/test-host.sh
 #include <dirent.h>
 #include <fcntl.h>
@@ -21,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +41,30 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
+
+// Inject failures only on the calling test thread, without needing a full
+// filesystem or a noexec mount. All mappings use the kernel's real VM code.
+static thread_local bool noexec;
+static thread_local int fail_reservations;
+#ifdef IDROID_MEMOBJ_REAL_VM
+extern "C" void* __real_mmap(void*, size_t, int, int, int, off_t);
+extern "C" void* __wrap_mmap(void* at, size_t len, int prot, int flags, int fd, off_t off) {
+  if (noexec && fd >= 0 && (prot & PROT_EXEC)) {
+    errno = EPERM;
+    return MAP_FAILED;
+  }
+  return __real_mmap(at, len, prot, flags, fd, off);
+}
+extern "C" int __real_fallocate(int, int, off_t, off_t);
+extern "C" int __wrap_fallocate(int fd, int mode, off_t off, off_t len) {
+  if (fail_reservations > 0) {
+    --fail_reservations;
+    errno = ENOSPC;
+    return -1;
+  }
+  return __real_fallocate(fd, mode, off, len);
+}
+#endif
 
 namespace idroid {
 
@@ -116,6 +142,9 @@ int port_deallocate(uint32_t name) {
 }
 }  // namespace ipc
 
+#ifdef IDROID_MEMOBJ_REAL_VM
+namespace identity { bool mac() { return false; } }
+#else
 namespace vm {
 static std::mutex g_vm_mu;
 static std::vector<std::pair<uint64_t, uint64_t>> g_vm_used;
@@ -151,7 +180,7 @@ bool is_free(uint64_t addr, uint64_t len) {
   return true;
 }
 
-bool make_shareable(uint64_t, uint64_t, int) { return false; }
+bool make_shareable(uint64_t, uint64_t, int, int) { return false; }
 int map_anon(uint64_t* addr, uint64_t len, uint64_t, uint32_t flags, int prot) {
   if (!addr || !*addr || (flags & 1)) return 3;
   const uint64_t rlen = round_up(len);
@@ -161,6 +190,28 @@ int map_anon(uint64_t* addr, uint64_t len, uint64_t, uint32_t flags, int prot) {
   mark(*addr, rlen, true);
   memobj::bump_maps_gen(*addr, *addr + rlen);
   return 0;
+}
+int map_staged(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int, void* staged) {
+  if (!addr || !*addr || (flags & 1)) return 3;
+  if (!range_in_guest(*addr, len) || (*addr & (kPage - 1)) || (*addr & mask)) return 1;
+  if (!(flags & 0x4000) && !is_free(*addr, len)) return 3;
+  if (mremap(staged, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, reinterpret_cast<void*>(*addr)) == MAP_FAILED)
+    return 3;
+  memobj::on_unmap(*addr, len);
+  mark(*addr, len, true);
+  memobj::bump_maps_gen(*addr, *addr + len);
+  return 0;
+}
+int map_prepared(uint64_t* addr, uint64_t len, uint64_t mask, uint32_t flags, int prot,
+                 PrepareMapping prepare, void* context) {
+  if (!addr || !*addr || (flags & 1)) return 3;
+  if (!range_in_guest(*addr, len) || (*addr & (kPage - 1)) || (*addr & mask)) return 1;
+  if (!(flags & 0x4000) && !is_free(*addr, len)) return 3;
+  void* staged = nullptr;
+  if (int kr = prepare(context, &staged)) return kr;
+  int kr = map_staged(addr, len, mask, flags, prot, staged);
+  if (kr) munmap(staged, len);
+  return kr;
 }
 void note_ro_cache_write(uint64_t, uint64_t) {}
 void release(uint64_t addr, uint64_t len) {
@@ -181,6 +232,7 @@ bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
 bool write_held(uint64_t) { return false; }
 }  // namespace vm
 
+#endif
 }  // namespace idroid
 
 using namespace idroid;
@@ -385,6 +437,53 @@ static void cleanup_dir(const char* dir) {
   if (rmdir(dir) != 0) fatal("rmdir %s failed", dir);
 }
 
+static uint64_t backing_bytes() {
+  DIR* dir = opendir(path::shm_dir());
+  if (!dir) fatal("open backing directory");
+  uint64_t bytes = 0;
+  while (dirent* de = readdir(dir)) {
+    if (strncmp(de->d_name, "mem-", 4)) continue;
+    struct stat st{};
+    if (fstatat(dirfd(dir), de->d_name, &st, 0)) fatal("stat backing");
+    bytes += static_cast<uint64_t>(st.st_blocks) * 512;
+  }
+  closedir(dir);
+  return bytes;
+}
+
+static void test_remap_storage() {
+  constexpr uint64_t len = 8ull << 20;
+  auto alias = [] {
+    uint64_t src = 0, dst = 0;
+    int cur, max;
+    if (vm::map_anon(&src, len, 0, 1, PROT_READ | PROT_WRITE) ||
+        memobj::remap(&dst, len, 0, 1, src, false, &cur, &max))
+      fatal("create sparse alias");
+    *reinterpret_cast<volatile uint8_t*>(src) = 0x34;
+    if (*reinterpret_cast<volatile uint8_t*>(dst) != 0x34) fatal("disconnected sparse alias");
+    vm::release(src, len);
+    return dst;
+  };
+  uint64_t live = alias();
+  auto* bytes = reinterpret_cast<volatile uint8_t*>(live);
+  bytes[0] = 0x68;
+  for (int i = 0; i < 11; ++i) vm::release(alias(), len);
+  uint64_t retained = backing_bytes();
+  check(retained >= len && retained < 10 * len, "released sparse remaps collected below the entry threshold");
+  fail_reservations = 1;
+  uint64_t retry = alias();
+  retained = backing_bytes();
+  check(!fail_reservations && retained >= 2 * len && retained < 3 * len && bytes[0] == 0x68,
+        "ENOSPC reclaims unused files, keeps the live alias and retries exportable backing");
+  vm::release(retry, len);
+  fail_reservations = 2;
+  uint64_t local = alias();
+  check(!fail_reservations && backing_bytes() < 2 * len && bytes[0] == 0x68,
+        "persistent ENOSPC falls back to a local alias without leaking partial files");
+  vm::release(local, len);
+  vm::release(live, len);
+}
+
 int main() {
   const char* base = getenv("TMPDIR");
   if (!base || !*base) base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -421,6 +520,61 @@ int main() {
   sa.sa_sigaction = segv_handler;
   sa.sa_flags = SA_SIGINFO;
   sigaction(SIGSEGV, &sa, nullptr);
+
+  test_remap_storage();
+
+  // Export a subrange of a shared anonymous remap, then drop the entry
+  // port. All three live views must still refer to the same bytes.
+  {
+    const uint64_t len = 4 * vm::kPage;
+    const int rw = PROT_READ | PROT_WRITE;
+    uint64_t src = 0, alias = 0, peer = 0;
+    int cur = 0, max = 0;
+    if (vm::map_anon(&src, len, 0, 1, rw) ||
+        memobj::remap(&alias, len, 0, 1, src, false, &cur, &max))
+      fatal("allocate exportable remap");
+    auto* original = reinterpret_cast<volatile uint8_t*>(src + vm::kPage);
+    auto* second = reinterpret_cast<volatile uint8_t*>(alias + vm::kPage);
+    *original = 0x56;
+    uint64_t size = vm::kPage, eid = 0;
+    uint32_t port = 0;
+    if (memobj::make_entry(&size, alias + vm::kPage, rw, 0, &port) ||
+        entry_of(port, &eid) != mig::Kobj::kMemEntry ||
+        memobj::map_entry(eid, &peer, size, 0, 1, 0, false, rw))
+      fatal("export shared remap subrange");
+    ipc::port_deallocate(port);
+    auto* third = reinterpret_cast<volatile uint8_t*>(peer);
+    check(*third == 0x56, "exported anonymous remap subrange sees producer bytes");
+    *original = 0x78;
+    check(*second == 0x78 && *third == 0x78, "producer writes reach both exported aliases");
+    *third = 0x9a;
+    check(*second == 0x9a && *original == 0x9a, "exported writes reach producer after port release");
+    vm::release(peer, size);
+    vm::release(alias, len);
+    vm::release(src, len);
+  }
+
+  // Force an EOF while preparing a private copy over an existing mapping.
+  {
+    uint64_t len = vm::kPage, dst = 0, eid = 0;
+    uint32_t port = 0;
+    const int rw = PROT_READ | PROT_WRITE;
+    if (memobj::make_entry(&len, 0, 0x020000u | rw, 0, &port) || vm::map_anon(&dst, len, 0, 1, rw))
+      fatal("allocate overwrite test");
+    entry_of(port, &eid);
+    char file[512];
+    path::format_shm_mem(file, sizeof file, path::shm_dir(), static_cast<int>(eid));
+    if (truncate(file, 0)) fatal("truncate test backing");
+    auto* byte = reinterpret_cast<volatile uint8_t*>(dst);
+    *byte = 0x73;
+    int occupied = memobj::map_entry(eid, &dst, len, 0, 0, 0, true, rw);
+    check(occupied == 3 && *byte == 0x73,
+          "occupied private copy rejects destination before reading the truncated backing");
+    int kr = memobj::map_entry(eid, &dst, len, 0, 0x4000, 0, true, rw);
+    check(kr && !vm::is_free(dst, len) && *byte == 0x73, "failed private copy preserves fixed destination");
+    vm::release(dst, len);
+    ipc::port_deallocate(port);
+  }
 
   // 0. What mach_vm_region answers of memory ikernel made for a message, as it is shared in part,
   // copied on write, protected and unmapped: the host's map at each step, met once.
@@ -873,6 +1027,27 @@ int main() {
     p_rem[192] = 0x9B;
     check(p_peer[192] == 0x9B, "sub-range: remote map write visible in peer");
 
+    // The mapping is realized lazily, but the copy belongs to the instant
+    // the request was made, including the sub-entry's offset.
+    uint64_t remote_copy = 0;
+    if (memobj::map_entry_remote(1, sub_eid, &remote_copy, vm::kPage, 0, 0, 0, true, PROT_READ))
+      fatal("map remote sub-range copy failed");
+    p_peer[192] = 0x23;
+    auto* snapshot = reinterpret_cast<volatile uint8_t*>(remote_copy);
+    check(snapshot[192] == 0x9B, "remote copy excludes writes before first access");
+    p_peer[192] = 0x41;
+    check(snapshot[192] == 0x9B && p_rem[192] == 0x41, "remote copy stays isolated from shared writes");
+    unmap_backing(remote_copy, vm::kPage);
+
+    int cur = 0, max = 0;
+    if (mprotect(reinterpret_cast<void*>(ring1_va), vm::kPage, PROT_NONE)) fatal("protect view failed");
+    memobj::on_protect(ring1_va, vm::kPage, PROT_NONE);
+    check(memobj::remap_remote(1, &remote_copy, vm::kPage, 0, 0, ring1_va, true, &cur, &max) != 0,
+          "remote remap refuses to copy unreadable bytes as zeros");
+    if (mprotect(reinterpret_cast<void*>(ring1_va), vm::kPage, PROT_READ | PROT_WRITE))
+      fatal("restore view failed");
+    memobj::on_protect(ring1_va, vm::kPage, PROT_READ | PROT_WRITE);
+
     // Bounds enforcement on sub-range views: oversized mappings, out-of-range offsets,
     // overflow offsets, and oversized child views must be rejected so neighboring pages
     // (such as page 3 beyond the 1-page view at page 2) cannot be mapped or modified.
@@ -1035,14 +1210,39 @@ int main() {
     uint64_t rw_eid = 0;
     entry_of(rw_eport, &rw_eid);
 
+    // A shared executable mapping cannot fall back to private pages. A
+    // rejected fixed overwrite must keep the previous destination live.
+    uint64_t old = 0;
+    if (vm::map_anon(&old, vm::kPage, 0, 1, PROT_READ | PROT_WRITE)) fatal("reserve exec destination");
+    auto* old_byte = reinterpret_cast<volatile uint8_t*>(old);
+    *old_byte = 0x68;
+    noexec = true;
+    int denied = memobj::map_entry(rw_eid, &old, vm::kPage, 0, 0x4000, 0, false, PROT_READ | PROT_EXEC);
+    noexec = false;
+    check(denied == 2 && !vm::is_free(old, vm::kPage) && *old_byte == 0x68,
+          "shared exec denial preserves the fixed destination");
+    uint32_t cp_port = 0;
+    uint64_t cp_eid = 0;
+    if (memobj::make_entry(&rw_esz, rw_src, 0x200000u | PROT_READ, 0, &cp_port) ||
+        entry_of(cp_port, &cp_eid) != mig::Kobj::kMemEntry) fatal("create exec snapshot");
+    noexec = true;
+    int fallback = memobj::map_entry(cp_eid, &old, vm::kPage, 0, 0x4000, 0, true, PROT_READ | PROT_EXEC);
+    noexec = false;
+    check(!fallback && reinterpret_cast<Fn>(old)() == 21, "local immutable exec copy survives EPERM");
+    ipc::port_deallocate(cp_port);
+    vm::release(old, vm::kPage);
+
     uint64_t loc_cp = rw_loc_cp;
     check(memobj::map_entry(rw_eid, &loc_cp, vm::kPage, 0, 0, 0, /*copy=*/true, PROT_READ | PROT_EXEC) == 0 &&
               reinterpret_cast<Fn>(loc_cp)() == 21,
           "exec entry from RW: local copy=true PROT_EXEC snapshot executes");
     uint64_t rem_cp = 0;
-    check(memobj::map_entry_remote(1, rw_eid, &rem_cp, vm::kPage, 0, 0, 0, /*copy=*/true, PROT_READ | PROT_EXEC) == 0 &&
-              rem_cp != 0 && memobj::on_remote_fault(rem_cp) && reinterpret_cast<Fn>(rem_cp)() == 21,
-          "exec entry from RW: remote copy=true PROT_EXEC snapshot realizes and executes");
+    noexec = true;
+    bool executable = memobj::map_entry_remote(1, rw_eid, &rem_cp, vm::kPage, 0, 0, 0, true,
+                                               PROT_READ | PROT_EXEC) == 0 &&
+                      rem_cp != 0 && memobj::on_remote_fault(rem_cp) && reinterpret_cast<Fn>(rem_cp)() == 21;
+    noexec = false;
+    check(executable, "remote executable copy survives EPERM on noexec backing");
 
     uint64_t loc_rx = rw_loc_rx;
     int kr_loc_rx = memobj::map_entry(rw_eid, &loc_rx, vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ | PROT_EXEC);
@@ -1121,8 +1321,8 @@ int main() {
     // Mutate RW source after snapshots are realized and verify both local and remote copy=true stay at 21.
     rw_src_insn[0] = 0x528009e0u;  // mov w0, #79
     __builtin___clear_cache(reinterpret_cast<char*>(loc_cp), reinterpret_cast<char*>(loc_cp + 8));
-    __builtin___clear_cache(reinterpret_cast<char*>(rem_cp), reinterpret_cast<char*>(rem_cp + 8));
-    check(reinterpret_cast<Fn>(loc_cp)() == 21 && reinterpret_cast<Fn>(rem_cp)() == 21,
+    if (executable) __builtin___clear_cache(reinterpret_cast<char*>(rem_cp), reinterpret_cast<char*>(rem_cp + 8));
+    check(executable && reinterpret_cast<Fn>(loc_cp)() == 21 && reinterpret_cast<Fn>(rem_cp)() == 21,
           "exec entry from RW: local and remote copy=true PROT_EXEC snapshots remain isolated after RW write");
     if (kr_loc_rx == 0 && kr_rem_rx == 0) {
       __builtin___clear_cache(reinterpret_cast<char*>(loc_rx), reinterpret_cast<char*>(loc_rx + 8));
@@ -1289,6 +1489,10 @@ int main() {
 
     check(rkr == 0 && out_dst == rdst && cur_p == PROT_READ && rs.ok,
           "region snapshot: concurrent reader sees final protection after copied remap");
+    check(memobj::remap(&out_dst, UINT64_MAX, 0, 0, rsrc + 2, true, &cur_p, &max_p) != 0,
+          "remap rejects size plus source page offset overflow");
+    check(memobj::remap_remote(1, &out_dst, UINT64_MAX, 0, 0, rsrc + 2, true, &cur_p, &max_p) != 0,
+          "remote remap rejects size plus source page offset overflow");
     vm::release(rdst, vm::kPage);
     vm::release(rsrc, vm::kPage);
   }
@@ -1904,7 +2108,7 @@ int main() {
       if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
         fatal("orphan gc: 14c make_entry failed");
       uint64_t eid = 0;
-      ipc::kobject_of(p, &eid);
+      entry_of(p, &eid);
       uint64_t va = mapped_base + static_cast<uint64_t>(i) * (2 * vm::kPage);
       if (memobj::map_entry(eid, &va, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
         fatal("orphan gc: 14c map_entry failed");
@@ -1933,7 +2137,7 @@ int main() {
       if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
         fatal("orphan gc: 14c big make_entry failed");
       uint64_t eid = 0;
-      ipc::kobject_of(p, &eid);
+      entry_of(p, &eid);
       uint64_t va = big_base + static_cast<uint64_t>(i) * (2 * kBigSize);
       if (memobj::map_entry(eid, &va, kBigSize, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
         fatal("orphan gc: 14c big map_entry failed");
@@ -2048,7 +2252,7 @@ int main() {
       scan_count.store(0, std::memory_order_relaxed);
       uint32_t ext_port = make_named(vm::kPage, "14e local ext");
       uint64_t ext_eid = 0, ext_va = ext_va_base;
-      ipc::kobject_of(ext_port, &ext_eid);
+      entry_of(ext_port, &ext_eid);
       check(memobj::map_entry(ext_eid, &ext_va, kExtSize, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
             "orphan gc: map_entry extends 1-page root backing to 32 MiB");
       struct stat ext_st {};
@@ -2076,7 +2280,7 @@ int main() {
       scan_count.store(0, std::memory_order_relaxed);
       uint32_t mext_port = make_named(vm::kPage, "14e mapped ext");
       uint64_t mext_eid = 0, mext_va = ext_va_base;
-      ipc::kobject_of(mext_port, &mext_eid);
+      entry_of(mext_port, &mext_eid);
       if (memobj::map_entry(mext_eid, &mext_va, kExtMappedSize, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
         fatal("orphan gc: 14e mapped extended map_entry failed");
       ipc::port_deallocate(mext_port);
@@ -2092,7 +2296,7 @@ int main() {
       scan_count.store(0, std::memory_order_relaxed);
       uint32_t rext_port = make_named(vm::kPage, "14e remote ext");
       uint64_t rext_eid = 0, rem_va = 0;
-      ipc::kobject_of(rext_port, &rext_eid);
+      entry_of(rext_port, &rext_eid);
       check(memobj::map_entry_remote(1, rext_eid, &rem_va, vm::kPage, 0, 0, kExtSize - vm::kPage, false,
                                      PROT_READ | PROT_WRITE) == 0 && rem_va != 0,
             "orphan gc: map_entry_remote extends 1-page root backing to 32 MiB");
@@ -2118,7 +2322,7 @@ int main() {
       // Byte threshold: drop a live unmapped 64 MiB entry during scan #1.
       uint32_t mid_port = make_named(64ull << 20, "14f mid 64M");
       uint64_t mid_eid = 0;
-      ipc::kobject_of(mid_port, &mid_eid);
+      entry_of(mid_port, &mid_eid);
       struct stat mid_before {};
       if (!stat_entry(mid_eid, &mid_before)) fatal("orphan gc: 14f stat mid_path failed");
       ipc::port_deallocate(make_named(32ull << 20, "14f byte kick"));
@@ -2246,7 +2450,7 @@ int main() {
       for (int iter = 0; iter < 16 && ok; ++iter) {
         uint32_t port = make_named(vm::kPage, "14h grow");
         uint64_t eid = 0;
-        ipc::kobject_of(port, &eid);
+        entry_of(port, &eid);
         std::atomic<int> ready{0};
         std::atomic<bool> go{false};
         GrowArg args[4] = {
@@ -2307,7 +2511,7 @@ int main() {
       memobj::dead_counters(&de0, &db0);
       check(de0 == 0 && db0 == 0, "orphan gc: 14i starts from zero dead counters");
       uint64_t eid = 0, sva = 0x540000000ull;
-      ipc::kobject_of(port, &eid);
+      entry_of(port, &eid);
       if (memobj::map_entry(eid, &sva, kStressBase, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
         fatal("orphan gc: 14i map_entry failed");
       ipc::port_deallocate(port);

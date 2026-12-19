@@ -70,6 +70,10 @@ public final class SendToAndroidStateTest {
         check("advancing mark writes prefs",
                 SendToAndroidState.downloadsChanged(markBehind, markDone, kept2, keptDone));
 
+        Set<String> multiline = setOf("report\npart two.pdf\n42 12000");
+        check("retain multiline name while waiting", SendToAndroidState.pruneDone(markBehind, multiline).equals(multiline));
+        check("prune multiline name when covered", SendToAndroidState.pruneDone(12000L, multiline).isEmpty());
+
         // Malformed done keys are dropped safely without throwing.
         Set<String> bad = SendToAndroidState.pruneDone(100L, setOf("broken", "a\n1 bad", "ok\n5 200"));
         check("malformed entries ignored cleanly", bad.equals(setOf("ok\n5 200")));

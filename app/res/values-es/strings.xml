@@ -243,11 +243,6 @@
     <string name="stop_on_remove">Apagar iOS al quitarlo de recientes</string>
     <string name="stop_on_remove_detail">Al quitar el iPhone de las apps recientes de Android, se termina esta sesión. Podrías perder el trabajo sin guardar. Si vas a la pantalla de inicio, sigue en ejecución.</string>
     <string name="settings_pip_off">Pasa el %1$s a segundo plano cuando vas a la pantalla de inicio de Android</string>
-    <string name="settings_island">Recorte superior</string>
-    <string name="settings_island_off">Desactivado</string>
-    <string name="settings_island_island">Dynamic Island</string>
-    <string name="settings_island_notch">Notch</string>
-    <string name="settings_island_note">Solo es estético: dibuja un notch o una Dynamic Island sobre el panel. Las áreas seguras del sistema invitado y las interacciones con la isla no cambian.</string>
     <string name="settings_watch_charger">Reloj en el cargador</string>
     <string name="settings_watch_charger_on">Se carga con este teléfono y muestra el modo Mesita de noche cuando no lo usas</string>
     <string name="settings_watch_charger_off">En la muñeca, funcionando con su batería</string>

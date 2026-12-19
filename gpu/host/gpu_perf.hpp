@@ -375,8 +375,7 @@ class GpuPerf {
   static bool is_frame_thread(const std::string& comm) {
     const auto kind = FrameHint::classify_comm(comm.c_str());
     return kind == FrameHint::ThreadKind::kWindow || kind == FrameHint::ThreadKind::kFrame ||
-           kind == FrameHint::ThreadKind::kVgpu || kind == FrameHint::ThreadKind::kQueue ||
-           comm.compare(0, 11, "gpu-client-") == 0;
+           kind == FrameHint::ThreadKind::kVgpu || comm.compare(0, 11, "gpu-client-") == 0;
   }
 
   // Whether `comm` is a background shader compile pool thread: lowered to nice +4 without P-core
@@ -671,20 +670,23 @@ class GpuPerf {
     return gpu_online(cpus, gpu_parse_cpulist(text.c_str()));
   }
 
-  // This process's threads, by TID and comm.
+  // This process's threads, by TID, comm and CPU ticks.
   static std::vector<Thread> self_threads() {
     std::vector<Thread> threads;
     DIR* d = opendir("/proc/self/task");
     if (!d) return threads;
     while (dirent* e = readdir(d)) {
       if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-      char path[96];
-      snprintf(path, sizeof path, "/proc/self/task/%.12s/comm", e->d_name);
-      std::string comm = read_text(path);
-      while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
       Thread t;
       t.tid = static_cast<int32_t>(atoi(e->d_name));
-      t.comm = comm;
+      if (FrameHint::read_proc_stat(t.tid, &t.comm, &t.ticks)) {
+        t.has_ticks = true;
+      } else {
+        char path[96];
+        snprintf(path, sizeof path, "/proc/self/task/%.12s/comm", e->d_name);
+        t.comm = read_text(path);
+        while (!t.comm.empty() && (t.comm.back() == '\n' || t.comm.back() == '\r')) t.comm.pop_back();
+      }
       threads.push_back(std::move(t));
     }
     closedir(d);

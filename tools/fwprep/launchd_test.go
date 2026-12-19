@@ -459,7 +459,7 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if !fresh && disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")
 	}
-	if b, _ := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); string(b) != launchdPruneVersion {
+	if b, _ := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); string(b) != launchdPruneStamp(root) {
 		t.Errorf("stamp = %q", b)
 	}
 
@@ -1501,8 +1501,8 @@ func TestSearchdAndRapportdReenabled(t *testing.T) {
 			}
 		}
 	}
-	if b, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err != nil || string(b) != launchdPruneVersion {
-		t.Errorf("stamp = %q (%v), want %q", b, err, launchdPruneVersion)
+	if b, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err != nil || string(b) != launchdPruneStamp(root) {
+		t.Errorf("stamp = %q (%v), want %q", b, err, launchdPruneStamp(root))
 	}
 
 	// watchOS prune removes both from launchd.plist.
@@ -3968,5 +3968,137 @@ func TestRefreshMacLaunchdKeepsBiometrickitd(t *testing.T) {
 	}
 	if cached["MachServices"] == nil {
 		t.Fatal("the cached job lost its MachServices")
+	}
+}
+
+func TestAppCryptexJobsPrunedWhenAbsentAndRestoredWhenPresent(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		authKey   = "/System/Library/LaunchDaemons/com.apple.AuthenticationServicesCore.AuthenticationServicesAgent.plist"
+		pushKey   = "/System/Library/LaunchDaemons/com.apple.webkit.webpushd.plist"
+		normalKey = "/System/Library/LaunchDaemons/com.apple.duetexpertd.plist"
+	)
+	origDoc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			authKey: map[string]any{
+				"Label":        "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+				"Program":      "/System/Cryptexes/App/usr/libexec/AuthenticationServicesAgent",
+				"RunAtLoad":    true,
+				"KeepAlive":    true,
+				"MachServices": map[string]any{"com.apple.AuthenticationServicesCore.AuthenticationServicesAgent": true},
+			},
+			pushKey: map[string]any{
+				"Label":            "com.apple.webkit.webpushd",
+				"ProgramArguments": []any{"/System/Cryptexes/App/usr/libexec/webpushd"},
+				"LaunchEvents":     map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+				"MachServices":     map[string]any{"com.apple.webkit.webpushd.service": true},
+			},
+			normalKey: map[string]any{
+				"Label":        "com.apple.duetexpertd",
+				"Program":      "/usr/libexec/duetexpertd",
+				"MachServices": map[string]any{"com.apple.duetexpertd": true},
+			},
+		},
+	}
+	cachePath := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cachePath, origDoc); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without private/preboot/Cryptexes/App, App-cryptex jobs are omitted so launchd
+	// does not spawn xpcproxy (exit 78) and hang XPC clients indefinitely.
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("pruneLaunchdCache (without App cryptex): %v", err)
+	}
+	jobs, ok := binaryLaunchdJobs(cachePath)
+	if !ok {
+		t.Fatal("launchd.plist unreadable after prune without App cryptex")
+	}
+	if _, present := jobs[authKey]; present {
+		t.Error("AuthenticationServicesAgent remained in launchd.plist while App cryptex is absent")
+	}
+	if _, present := jobs[pushKey]; present {
+		t.Error("webpushd remained in launchd.plist while App cryptex is absent")
+	}
+	if _, present := jobs[normalKey]; !present {
+		t.Error("unrelated daemon was removed while App cryptex is absent")
+	}
+	if got, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err != nil || string(got) != launchdPruneStamp(root) {
+		t.Fatalf("stamp without App cryptex = %q (%v), want %q", got, err, launchdPruneStamp(root))
+	}
+
+	// A repeat boot while still absent must be a no-op.
+	before, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("repeat pruneLaunchdCache (without App cryptex): %v", err)
+	}
+	after, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+		t.Error("repeat pruneLaunchdCache rewrote launchd.plist unnecessarily")
+	}
+
+	// Installing the App cryptex changes the stamp and restores all App-cryptex jobs
+	// on demand from launchd.plist.orig.
+	sentinel := filepath.Join(root, appCryptexSentinel)
+	if err := os.MkdirAll(filepath.Dir(sentinel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sentinel, []byte("macho"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("pruneLaunchdCache (after App cryptex installed): %v", err)
+	}
+	jobs, ok = binaryLaunchdJobs(cachePath)
+	if !ok {
+		t.Fatal("launchd.plist unreadable after restoring App cryptex jobs")
+	}
+	authJob, _ := jobs[authKey].(map[string]any)
+	if authJob == nil {
+		t.Fatal("AuthenticationServicesAgent was not restored once App cryptex became present")
+	}
+	if ms, _ := authJob["MachServices"].(map[string]any); ms["com.apple.AuthenticationServicesCore.AuthenticationServicesAgent"] != true {
+		t.Errorf("restored AuthenticationServicesAgent lost MachServices: %#v", authJob)
+	}
+	if authJob["RunAtLoad"] != nil || authJob["KeepAlive"] != nil {
+		t.Errorf("restored AuthenticationServicesAgent kept eager keys: %#v", authJob)
+	}
+	pushJob, _ := jobs[pushKey].(map[string]any)
+	if pushJob == nil {
+		t.Fatal("webpushd was not restored once App cryptex became present")
+	}
+	if pushJob["LaunchEvents"] != nil {
+		t.Errorf("restored webpushd kept LaunchEvents: %#v", pushJob)
+	}
+	if got, err := os.ReadFile(filepath.Join(xpc, ".launchd.pruned")); err != nil || string(got) != launchdPruneVersion {
+		t.Fatalf("stamp with App cryptex = %q (%v), want %q", got, err, launchdPruneVersion)
+	}
+
+	// Removing the App cryptex again prunes them again cleanly.
+	if err := os.RemoveAll(filepath.Join(root, "private/preboot/Cryptexes/App")); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("pruneLaunchdCache (after App cryptex removed): %v", err)
+	}
+	jobs, ok = binaryLaunchdJobs(cachePath)
+	if !ok {
+		t.Fatal("launchd.plist unreadable after re-pruning")
+	}
+	if _, present := jobs[authKey]; present {
+		t.Error("AuthenticationServicesAgent was not pruned again after App cryptex removal")
+	}
+	if _, present := jobs[pushKey]; present {
+		t.Error("webpushd was not pruned again after App cryptex removal")
 	}
 }

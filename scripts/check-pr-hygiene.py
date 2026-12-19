@@ -656,12 +656,24 @@ def check_gpu_patches_tree(patches_dir: Path) -> tuple[int, int, list[str]]:
     return series_count, total_patches, errors
 
 
+def _repo_root() -> Path:
+    """The repository this script sits in, however deep in it the script is."""
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / ".git").exists():
+            return parent
+    for parent in here.parents:
+        if (parent / "CMakeLists.txt").is_file():
+            return parent
+    return here.parents[1]
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--repo",
         type=Path,
-        default=Path(__file__).resolve().parents[1],
+        default=_repo_root(),
         help="path to git repository root (default: repo containing this script)",
     )
     range_group = parser.add_mutually_exclusive_group()

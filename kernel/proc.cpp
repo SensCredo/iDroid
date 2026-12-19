@@ -1287,7 +1287,12 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
         const bool root_exec = diskimage::root_exec(resolved, argv);
         const bool setuid_exec = (mode & S_ISUID) != 0 || root_exec;
         const bool setgid_exec = (mode & S_ISGID) != 0;
-        cred::exec_setid(uid, root_exec ? 0 : st.st_uid, setuid_exec);
+        const uint32_t file_uid = root_exec ? 0 : st.st_uid;
+        // XNU's exec_handle_sugid: every exec clears the taint, and a set-ID image sets it
+        // again where it changes the effective id (a process here belongs to no group but
+        // its effective one). zsh, exec'd by the setuid login, is not tainted.
+        const bool taints = (setuid_exec && cr.euid != file_uid) || (setgid_exec && cr.egid != st.st_gid);
+        cred::exec_setid(uid, file_uid, setuid_exec);
         cred::exec_setid(gid, st.st_gid, setgid_exec);
         cr.ruid = uid.real;
         cr.euid = uid.eff;
@@ -1295,7 +1300,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
         cr.rgid = gid.real;
         cr.egid = gid.eff;
         cr.svgid = gid.saved;
-        cr.sugid = cr.sugid || setuid_exec || setgid_exec;
+        cr.sugid = taints;
       }
     }
   }
@@ -1329,8 +1334,10 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   th->suspend_count = 0;
   th->stopped = 0;
   guest_signals_on_exec(th);
-  // The port's stable key from the start: thread_terminate finds a thread by it.
-  th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
+  // Publish the new thread port key after guest_signals_on_exec, which clears the old image's.
+  __atomic_store_n(&th->thread_port_key, ipc::kobject_key(th->thread_port, mig::Kobj::kThread),
+                   __ATOMIC_RELEASE);
+  threads::qos_nice_reset_self();
 
   uint64_t lo, hi;
   auto stack = [&] { return loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port); };
@@ -2802,7 +2809,8 @@ trap::Sys fork() {
     th->thread_port = ipc::kobject_port(mig::Kobj::kThread, 0);
     th->reply_port = 0;
     guest_signals_on_fork(th);
-    th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
+    __atomic_store_n(&th->thread_port_key, ipc::kobject_key(th->thread_port, mig::Kobj::kThread),
+                     __ATOMIC_RELEASE);
   }
   trap::necp_reset(trap::NecpReset::Fork);
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
@@ -2871,9 +2879,12 @@ bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* 
   uint32_t& saved = gid ? cr.svgid : cr.svuid;
   idroid::cred::Ids ids{real, eff, saved};
   if (!idroid::cred::set_ids(ids, which, a, b, cr.euid == 0)) return false;
-  if (real != ids.real) real = ids.real;
-  if (eff != ids.eff) eff = ids.eff;
-  if (saved != ids.saved) saved = ids.saved;
+  // XNU's kauth_cred_proc_update(PROC_SETTOKEN_SETUGID): a credential that changes taints
+  // the process until its next exec.
+  if (real != ids.real || eff != ids.eff || saved != ids.saved) cr.sugid = true;
+  real = ids.real;
+  eff = ids.eff;
+  saved = ids.saved;
   *result = cr;
   return true;
 }

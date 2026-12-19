@@ -248,11 +248,6 @@
     <string name="stop_on_remove">최근 앱에서 지우면 iOS 종료</string>
     <string name="stop_on_remove_detail">Android 최근 앱에서 iPhone을 지우면 세션이 종료되고 저장하지 않은 내용이 사라질 수 있습니다. 홈으로 이동하면 계속 실행됩니다.</string>
     <string name="settings_pip_off">Android에서 홈으로 갈 때 %1$s 화면을 백그라운드로 보내기</string>
-    <string name="settings_island">상단 컷아웃</string>
-    <string name="settings_island_off">끔</string>
-    <string name="settings_island_island">다이내믹 아일랜드</string>
-    <string name="settings_island_notch">노치</string>
-    <string name="settings_island_note">시각적 효과만: 패널 위에 노치 또는 Dynamic Island를 그립니다. 게스트의 안전 영역과 아일랜드 상호작용은 변경되지 않습니다.</string>
     <string name="settings_watch_charger">충전기에 올려 둔 시계</string>
     <string name="settings_watch_charger_on">이 휴대전화와 함께 충전하며, 가만히 두면 침대 머리맡 모드를 표시합니다</string>
     <string name="settings_watch_charger_off">손목에 착용한 상태로, 자체 배터리로 작동</string>

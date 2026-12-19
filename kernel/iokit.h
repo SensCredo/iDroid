@@ -25,6 +25,10 @@ extern int g_glass_lead_us;
 // the swap asks for (kernel/frame_pace.h).
 extern bool g_frame_pace;
 extern bool g_adaptive_phase;
+// --dynamic-island: the phone's device tree says it has a Dynamic Island (MobileGestalt's
+// DeviceSupportsDynamicIsland is IODeviceTree:/product's island-notch-location being nonzero),
+// so SpringBoard shows its own island in place of the notch.
+extern bool g_dynamic_island;
 
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.

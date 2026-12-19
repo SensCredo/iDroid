@@ -710,7 +710,7 @@ public final class SettingsActivity extends Activity {
     private int targetRes(String title) {
         int[] candidates = {
                 R.string.settings_theme, R.string.settings_refresh, R.string.settings_gpu_driver,
-                R.string.settings_turnip_mode, R.string.settings_island,
+                R.string.settings_turnip_mode, R.string.settings_dynamic_island,
                 R.string.settings_language_app, R.string.settings_language_guest
         };
         for (int res : candidates) {
@@ -723,7 +723,7 @@ public final class SettingsActivity extends Activity {
     private int searchSummaryRes(int titleRes) {
         int summaryRes = 0;
         if (titleRes == R.string.phone_pixel_perfect) summaryRes = R.string.phone_pixel_perfect_detail;
-        else if (titleRes == R.string.settings_island) summaryRes = R.string.settings_island_note;
+        else if (titleRes == R.string.settings_dynamic_island) summaryRes = R.string.settings_dynamic_island_detail;
         else if (titleRes == R.string.safe_start) summaryRes = R.string.safe_detail;
         else if (titleRes == R.string.settings_delete_system) summaryRes = R.string.settings_delete_system_detail;
         else if (titleRes == R.string.settings_serial) summaryRes = R.string.settings_serial_detail;
@@ -926,16 +926,16 @@ public final class SettingsActivity extends Activity {
             indexSetting(R.string.phone_pixel_perfect,
                     "pixel perfect alignment 像素 精确 对齐", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
-            indexSetting(R.string.settings_island,
-                    "island notch cutout 灵动岛 刘海 关闭 遮挡 "
-                            + searchTranslations(R.string.settings_island_island,
-                                    R.string.settings_island_notch, R.string.settings_island_off),
+            indexSetting(R.string.settings_dynamic_island,
+                    "dynamic island notch cutout live activity 灵动岛 刘海 遮挡 实时活动 "
+                            + searchTranslations(R.string.settings_dynamic_island_off,
+                                    R.string.settings_dynamic_island_activities, R.string.settings_dynamic_island_always),
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
-            String islandTitle = getString(R.string.settings_island);
-            for (int cutoutRes : new int[] {R.string.settings_island_off,
-                    R.string.settings_island_island, R.string.settings_island_notch}) {
-                indexOption(getString(cutoutRes), Page.DISPLAY, islandTitle,
-                        "island notch cutout " + searchTranslations(cutoutRes),
+            String islandTitle = getString(R.string.settings_dynamic_island);
+            for (int islandRes : new int[] {R.string.settings_dynamic_island_off,
+                    R.string.settings_dynamic_island_activities, R.string.settings_dynamic_island_always}) {
+                indexOption(getString(islandRes), Page.DISPLAY, islandTitle,
+                        "dynamic island notch " + searchTranslations(islandRes),
                         R.drawable.ic_ui_home_display, indigo);
             }
             indexSetting(R.string.panel_guest,
@@ -1407,21 +1407,23 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.phone_pixel_perfect_detail),
                     prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false),
                     (button, checked) -> prefs.edit().putBoolean(PhoneDisplay.PIXEL_PERFECT, checked).apply());
-            android.content.SharedPreferences islandPrefs = getSharedPreferences("panel", MODE_PRIVATE);
-            String cutoutLabel = getString(R.string.settings_island);
-            String[] cutouts = {getString(R.string.settings_island_off), getString(R.string.settings_island_island),
-                    getString(R.string.settings_island_notch)};
-            String[] cutoutStyles = {"off", "island", "notch"};
-            int cutoutNow = PanelView.cutoutStyle(islandPrefs);
-            LinearLayout cutoutGroup = group(null);
-            row(cutoutGroup, cutoutLabel, cutouts[cutoutNow], v -> {
-                ui.choose(cutoutLabel, cutouts, cutoutNow, which -> {
-                    if (which == cutoutNow) return;
-                    islandPrefs.edit().putString(PanelView.NOTCH_STYLE, cutoutStyles[which]).apply();
+            android.content.SharedPreferences panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+            String islandLabel = getString(R.string.settings_dynamic_island);
+            String[] islands = {getString(R.string.settings_dynamic_island_off),
+                    getString(R.string.settings_dynamic_island_activities),
+                    getString(R.string.settings_dynamic_island_always)};
+            String[] islandModes = {"off", "activities", "always"};
+            int islandNow = Math.max(0, java.util.Arrays.asList(islandModes)
+                    .indexOf(panelPrefs.getString(Kernel.DYNAMIC_ISLAND, "off")));
+            LinearLayout islandGroup = group(null);
+            row(islandGroup, islandLabel, islands[islandNow], v -> {
+                ui.choose(islandLabel, islands, islandNow, which -> {
+                    if (which == islandNow) return;
+                    panelPrefs.edit().putString(Kernel.DYNAMIC_ISLAND, islandModes[which]).apply();
                     render();
                 });
             });
-            ui.footer(cutoutGroup, getString(R.string.settings_island_note));
+            ui.footer(islandGroup, getString(R.string.settings_dynamic_island_detail));
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);

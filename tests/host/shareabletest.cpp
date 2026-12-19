@@ -8,8 +8,11 @@
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -88,8 +91,54 @@ static size_t count_resident(void* p, size_t len, size_t hpage) {
   return n;
 }
 
+// Size the file first so MAP_FIXED could still succeed after a short write.
+// Limit only the child: the second half of the backing cannot be written.
+static bool failed_write_preserves_source(size_t len) {
+  pid_t pid = fork();
+  if (pid == 0) {
+    const int rw = PROT_READ | PROT_WRITE;
+    void* src = mmap(nullptr, len, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int fd = static_cast<int>(syscall(SYS_memfd_create, "shareabletest", 1 /* MFD_CLOEXEC */));
+    rlimit lim{};
+    if (src == MAP_FAILED || fd < 0 || ftruncate(fd, len) || getrlimit(RLIMIT_FSIZE, &lim)) _exit(1);
+    lim.rlim_cur = len / 2;
+    if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &lim)) _exit(1);
+    auto* bytes = static_cast<volatile uint8_t*>(src);
+    bytes[0] = 0x5A;
+    bytes[len - 1] = 0x7D;
+    if (vm::make_shareable(reinterpret_cast<uint64_t>(src), len, rw, fd)) _exit(1);
+    if (bytes[0] != 0x5A || bytes[len - 1] != 0x7D) _exit(1);
+    bytes[len - 1] = 0xA5;  // The source must also be writable again.
+    _exit(bytes[len - 1] == 0xA5 ? 0 : 1);
+  }
+  int status = 0;
+  return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 int main() {
   printf("shareabletest:\n");
+  check(failed_write_preserves_source(vm::kPage), "short write preserves the writable source");
+  check(failed_write_preserves_source(8 * vm::kPage), "failed sparse write preserves the writable source");
+  // A borrowed file must have space for future writes even on untouched
+  // pages. A memfd gives a deterministic block count without filling a disk.
+  {
+    const size_t len = 8 * vm::kPage;
+    const int rw = PROT_READ | PROT_WRITE;
+    int fd = static_cast<int>(syscall(SYS_memfd_create, "shareabletest", 1 /* MFD_CLOEXEC */));
+    void* src = mmap(nullptr, len, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct stat st{};
+    bool ok = src != MAP_FAILED && fd >= 0 && ftruncate(fd, len) == 0 &&
+              vm::make_shareable(reinterpret_cast<uint64_t>(src), len, rw, fd) &&
+              fstat(fd, &st) == 0 && static_cast<size_t>(st.st_blocks) * 512 >= len;
+    if (ok) {
+      static_cast<volatile uint8_t*>(src)[len - 1] = 0xA5;
+      uint8_t byte = 0;
+      ok = pread(fd, &byte, 1, len - 1) == 1 && byte == 0xA5;
+    }
+    check(ok, "borrowed backing reserves untouched pages before their first write");
+    if (fd >= 0) close(fd);
+    if (src != MAP_FAILED) munmap(src, len);
+  }
   constexpr uint64_t kLen = 32ull << 20;  // 32 MiB sparse anonymous region
   const long hpage_raw = sysconf(_SC_PAGESIZE);
   const size_t hpage = hpage_raw > 0 ? static_cast<size_t>(hpage_raw) : 4096u;
@@ -335,7 +384,12 @@ int main() {
                        PROT_READ | PROT_WRITE) == 0 &&
               heap_addr >= vm::kHeapRangeLo && heap_addr + 0x970000 <= vm::kHeapRangeHi,
           "a heap-tagged allocation after it lands in the heap range");
-    if (heap_addr) vm::deallocate(heap_addr, 0x970000);
+    if (heap_addr) {
+      vm::deallocate(heap_addr, 0x970000);
+      // This fixture has no whole-guest reservation yet; don't leave a
+      // PROT_NONE VMA that the fresh macOS child cannot reserve over.
+      munmap(reinterpret_cast<void*>(heap_addr), vm::round_up(0x970000));
+    }
     // A heap-tagged request with its own hint inside the heap range (not its base) is a heap
     // request all the same: it is placed there, not refused for having spilled out.
     uint64_t hinted = vm::kHeapRangeLo + 64 * vm::kPage;
@@ -345,7 +399,10 @@ int main() {
               hinted >= vm::kHeapRangeLo && hinted + 0x970000 <= vm::kHeapRangeHi,
           "a heap-tagged allocation hinted inside the heap range lands there");
     if (hinted != hint && hinted) printf("  (hinted %#llx, placed %#llx)\n", (unsigned long long)hint, (unsigned long long)hinted);
-    if (hinted) vm::deallocate(hinted, 0x970000);
+    if (hinted) {
+      vm::deallocate(hinted, 0x970000);
+      munmap(reinterpret_cast<void*>(hinted), vm::round_up(0x970000));
+    }
     if (cage) vm::mark(cage, kCage, false);
 
     // Non-heap iOS map_anon keeps the kDefaultRangeEnd cap and rejects 16 GiB.

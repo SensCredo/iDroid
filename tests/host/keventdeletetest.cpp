@@ -37,15 +37,18 @@ void kevent_request(bool) {}
 }
 namespace ipc {
 void set_ready_batch_hook(ReadyBatchHook) {}
-void set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie) {
+uint64_t ready_hook_key(uint32_t) { return 1; }
+uint64_t set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie) {
   ready(cookie);
+  return 1;
 }
 void clear_ready_hook(uint32_t, uint64_t) {}
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t) {
   std::abort();
 }
 
-bool peek(uint32_t name, uint32_t*, uint32_t* member) {
+bool peek(uint32_t name, uint32_t*, uint32_t* member, uint64_t key) {
+  if (key != 1) std::abort();
   // produce has marked the original busy and released the lock. Don't
   // finish delivery until EV_DELETE has bound itself to that registration.
   for (;;) {
