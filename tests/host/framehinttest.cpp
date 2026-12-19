@@ -196,8 +196,8 @@ void test_frame_policy() {
   fake.now += 10000000;
   hint.report(3000000, 16000000);
   check(fake.targets == std::vector<int64_t>({6000000, 12000000}), "target follows 75% of the frame period");
-  check(fake.reports == std::vector<int64_t>({5000000, 4000000, 12000000, 3000000}),
-        "only the first frame after more than 250 ms idle gets a boost");
+  check(fake.reports == std::vector<int64_t>({5000000, 12000000, 13500000}),
+        "cheap sparse updates skip reporting, idle resume boosts to 2x target, active frames hold +12.5% floor");
   fake.now = 1999999999;
   hint.report(5000000, 16000000);
   check(fake.scans == 1 && logged("longest 5.0") == 1, "scan immediately and log measured frame times");
@@ -500,15 +500,15 @@ void test_sparse_resume() {
   };
   frame(0);
   for (int gap : {82, 115, 99, 99, 82}) frame(gap);
-  check(fake.workload_increases.empty() && fake.reports.back() == 3000000,
-        "idle Home Screen updates keep their measured duration");
+  check(fake.workload_increases.empty() && fake.reports.size() == 1 && fake.reports.back() == 3000000,
+        "cheap idle Home Screen updates skip PowerHAL reports without poisoning uclamp");
   frame(33);
   check(fake.workload_increases.size() == 1 && fake.reports.back() == 12000000,
         "the first animation frame after sparse updates gets the resume hint");
   frame(16);
   frame(8);
-  check(fake.workload_increases.size() == 1 && fake.reports.back() == 3000000,
-        "ongoing animation does not repeat the hint");
+  check(fake.workload_increases.size() == 1 && fake.reports.back() == 6750000,
+        "ongoing animation does not repeat resume and holds active headroom floor");
   for (int i = 0; i < 4; ++i) frame(90, 80);
   frame(16);
   check(fake.workload_increases.size() == 1, "expensive frames do not count as idle time");
@@ -1007,16 +1007,19 @@ void test_guest_compositor_stays() {
 
 void test_driver_and_display_reader_classification() {
   for (const char* comm :
-       {"mali-event-hand", "mali-event-hand\n", "ImageReader-117", "ImageReader-117\n"}) {
+       {"mali-event-hand", "mali-event-hand\n", "ImageReader-117", "ImageReader-117\n",
+        "m2v-blocks", "m2v-blocks\n"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
+  }
+  for (const char* comm : {"rvg-queue-0", "rvg-queue-15", "rvg-queue\n"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kQueue, comm);
   }
   for (const char* comm : {"rvg-event-waits", "rvg-event-waits\n", "rvg-compile-0",
                            "m2v-reaper", "m2v-reaper\n"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
   }
   for (const char* comm :
-       {"ImageReader", "mali-event", "mali-utility-wo", "mali-mem-purge", "mali-cmar-backe",
-        "m2v-blocks"}) {
+       {"ImageReader", "mali-event", "mali-utility-wo", "mali-mem-purge", "mali-cmar-backe"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kHost, comm);
   }
 
@@ -1139,16 +1142,25 @@ void test_report_work_duration2_with_gpu() {
     check(fake.reports2[0].start == 96000000 && fake.reports2[0].cpu == 4000000 &&
               fake.reports2[0].gpu == 6500000 && fake.reports2[0].total == 6500000,
           "report2 sets positive start, CPU, GPU, and max(CPU, GPU) total durations");
-    // Zero GPU duration falls back cleanly to scalar report without calling report2.
+    // Zero GPU duration falls back cleanly to scalar report with the active headroom floor.
+    const int64_t target120 = (8333333LL * 3) / 4;
+    const int64_t floor120 = target120 + target120 / 8;
     fake.now += 8333333;
     hint.report(3500000, 8333333, true, false, 0);
-    check(fake.reports2.size() == 1 && fake.reports.size() == 3 && fake.reports[1] == 3500000,
-          "zero GPU duration uses scalar report");
-    // Idle resume (>250 ms) boosts both CPU and GPU durations against 2x target (12.5 ms).
+    check(fake.reports2.size() == 1 && fake.reports.size() == 3 && fake.reports[1] == floor120 &&
+              fake.reports[2] == floor120,
+          "zero GPU duration uses scalar report with active headroom floor on both sessions");
+    // Missed 120 Hz refresh with GPU duration boosts both CPU and GPU durations in report2.
+    fake.now += 16666666;
+    hint.report(2500000, 8333333, true, false, 2000000);
+    check(fake.reports2.size() == 2 && fake.reports2[1].cpu == target120 * 2 &&
+              fake.reports2[1].gpu == target120 * 2 && fake.reports2[1].total == target120 * 2,
+          "missed 120 Hz cadence boosts both CPU and GPU work durations in report2");
+    // Idle resume (>250 ms) boosts both CPU and GPU durations against 2x target (12.0 ms).
     fake.now += 300000000;
     hint.report(3000000, 8000000, true, false, 2000000);
-    check(fake.reports2.size() == 2 && fake.reports2[1].cpu == 12000000 &&
-              fake.reports2[1].gpu == 12000000 && fake.reports2[1].total == 12000000,
+    check(fake.reports2.size() == 3 && fake.reports2[2].cpu == 12000000 &&
+              fake.reports2[2].gpu == 12000000 && fake.reports2[2].total == 12000000,
           "idle resume boosts both CPU and GPU work durations in report2");
     // Repeated report2 refusals fall back to scalar report immediately and disable report2 after 3 failures.
     fake.report2_rc = -1;
@@ -1156,8 +1168,8 @@ void test_report_work_duration2_with_gpu() {
       fake.now += 8000000;
       hint.report(4100000, 8000000, true, false, 5000000);
     }
-    check(fake.reports2.size() == 2 && logged("reportActualWorkDuration2 refused") == 1 &&
-              fake.reports.size() == 12,
+    check(fake.reports2.size() == 3 && logged("reportActualWorkDuration2 refused") == 1 &&
+              fake.reports.size() == 13,
           "three report2 refusals fall back to scalar reports and log once");
   }
   check(fake.wd_releases == 1, "FrameHint destructor releases AWorkDuration");
@@ -1186,34 +1198,128 @@ void test_guest_cadence_and_async_reporter() {
   check(fake.reports == std::vector<int64_t>({2000000, 2000000}),
         "first frame reports raw actual_ns to both sessions");
 
-  // Active on-cadence 120 Hz frame (gap = 8.33 ms, actual = 2.0 ms): gpu-host reports 2.0 ms,
-  // while guest_session holds at effective_target (6.25 ms) instead of collapsing guest uclamp.
+  // Active on-cadence 120 Hz frame (gap = 8.33 ms, actual = 2.0 ms): both gpu-host and
+  // guest_session hold at active_floor (+12.5% over effective_target) to prevent PowerHALs
+  // that couple uclamp.max to uclamp.min from throttling mid-animation.
   const int64_t period = 8333333;
   const int64_t target = (period * 3) / 4;
+  const int64_t active_floor = target + target / 8;
   hint.report(2000000, period, true, false, 0, 200, 1000000000 + period);
-  check(fake.reports.size() == 4 && fake.reports[2] == 2000000 && fake.reports[3] == target,
-        "on-cadence active frame holds guest_session at effective_target while session_ reports actual_ns");
+  check(fake.reports.size() == 4 && fake.reports[2] == active_floor && fake.reports[3] == active_floor,
+        "on-cadence active frame holds both sessions at +12.5% headroom floor");
 
-  // Missed 120 Hz refresh (gap = 16.67 ms, actual = 2.0 ms): guest_session gets boosted to 2x target.
+  // Missed 120 Hz refresh (gap = 16.67 ms, actual = 2.0 ms): both sessions boost up to 2x target.
   hint.report(2000000, period, true, false, 0, 200, 1000000000 + period * 3);
-  check(fake.reports.size() == 6 && fake.reports[4] == 2000000 && fake.reports[5] == target * 2,
-        "missed high-refresh frame boosts guest_session up to 2x effective_target");
+  check(fake.reports.size() == 6 && fake.reports[4] == target * 2 && fake.reports[5] == target * 2,
+        "missed high-refresh frame boosts both sessions up to 2x effective_target");
 
-  // Sustained steady 60 Hz playback on a 120 Hz screen (8+ consecutive ~16.67 ms gaps) backs off
-  // to raw actual_ns so steady 60 Hz video does not keep guest uclamp elevated.
+  // Sustained steady 60 Hz playback on a 120 Hz screen (8+ consecutive ~16.67 ms gaps) skips
+  // sub-target PowerHAL reports so boost releases cleanly without clamping uclamp.max.
   int64_t ts = 1000000000 + period * 3;
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < 6; ++i) {
     ts += period * 2;
     hint.report(2000000, period, true, false, 0, 200, ts);
   }
-  check(fake.reports.back() == 2000000,
-        "sustained steady half-rate playback backs off guest boost to raw actual_ns");
+  const size_t before_backoff = fake.reports.size();
+  ts += period * 2;  // 8th consecutive half-rate gap
+  hint.report(2000000, period, true, false, 0, 200, ts);
+  check(fake.reports.size() == before_backoff,
+        "sustained steady half-rate playback skips sub-target reports after 8 frames");
 
-  // Idle / sparse update (gap = 100 ms): neither session gets active guest boost.
+  // Idle / sparse update (gap = 100 ms): skips PowerHAL reports on both sessions.
   ts += 100000000;
   hint.report(2000000, period, true, false, 0, 200, ts);
-  check(fake.reports[fake.reports.size() - 2] == 2000000 && fake.reports.back() == 2000000,
-        "sparse 10 Hz idle update does not boost guest_session");
+  check(fake.reports.size() == before_backoff,
+        "sparse 10 Hz idle update skips PowerHAL reports on both sessions");
+}
+
+void test_queue_tier_and_fast_core_admit() {
+  // 28 held rvg-queue-* (kQueue) threads fill the 32-thread session alongside kWindow/kFrame.
+  // Newly spawned rvg-lane-0x1000, rvg-ring0-0, and m2v-blocks (kVgpu) outrank kQueue and enter
+  // within 250 ms via fast_core_admit without waiting the full 2 s scan interval.
+  Fake fake;
+  g = &fake;
+  fake.self = 10;
+  fake.now = 1000000000;
+  std::vector<FrameHint::Thread> initial = {
+      {10, "gpu-client-0"},
+      {11, "reims-vgpu.wind"},
+      {12, "m2v-submit"},
+      {13, "m2v-complete"},
+  };
+  for (int32_t tid = 200; tid < 228; ++tid) initial.push_back({tid, "rvg-queue-0"});
+  for (const auto& t : initial) fake.threads.push_back(t.tid);
+  auto seams = test_seams();
+  static const std::vector<FrameHint::Thread>* cur = nullptr;
+  cur = &initial;
+  seams.thread_kind = [](int32_t tid) {
+    for (const auto& t : *cur)
+      if (t.tid == tid) return FrameHint::classify_comm(t.comm.c_str());
+    return FrameHint::ThreadKind::kHost;
+  };
+  FrameHint hint(seam_say, seams, &fake);
+  hint.report(4000000, 8333333, true, true);
+  check(fake.made.size() == 1 && fake.made[0].size() == 32, "initial 32-thread session fills with queues");
+
+  // 300 ms later (well under 2 s), placement scan sees new rvg-lane, rvg-ring0, and m2v-blocks.
+  fake.now += 300000000;
+  std::vector<FrameHint::Thread> updated = initial;
+  updated.push_back({301, "rvg-lane-0x1000"});
+  updated.push_back({302, "rvg-ring0-0"});
+  updated.push_back({303, "m2v-blocks"});
+  hint.offer_threads(updated);
+  hint.report(4000000, 8333333, true, true);
+  auto has = [](const std::vector<int32_t>& v, int32_t id) {
+    return std::find(v.begin(), v.end(), id) != v.end();
+  };
+  check(fake.sets == 1 && fake.set_to[0].size() == 32 && has(fake.set_to[0], 301) &&
+            has(fake.set_to[0], 302) && has(fake.set_to[0], 303),
+        "new rvg-lane/rvg-ring0/m2v-blocks displace held rvg-queue threads within 250 ms");
+
+  // Once admitted, another snapshot 300 ms later with only new rvg-queue-* does not fast-admit.
+  fake.now += 300000000;
+  updated.push_back({304, "rvg-queue-29"});
+  hint.offer_threads(updated);
+  hint.report(4000000, 8333333, true, true);
+  check(fake.sets == 1, "new rvg-queue threads wait for the normal two-second refresh");
+}
+
+void test_guest_three_tier_ranking() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests[400] = "backboardd";
+  fake.guests[500] = "SpringBoard";
+  fake.guests[501] = "Preferences";
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest_tier(400, FrameHint::kGuestCompositor);
+  hint.add_guest_tier(500, FrameHint::kGuestApp);
+  hint.add_guest_tier(500, FrameHint::kGuestActive);  // promoted by GPU/interactive activity
+  hint.add_guest_tier(500, FrameHint::kGuestApp);     // must not downgrade
+  hint.add_guest_tier(501, FrameHint::kGuestActive);
+  // 40 idle widget extensions register later as kGuestApp.
+  for (int32_t tid = 600; tid < 640; ++tid) {
+    fake.guests[tid] = "WidgetExt";
+    hint.add_guest_tier(tid, FrameHint::kGuestApp);
+  }
+  hint.report(5000000, 8333333);
+  auto has = [](const std::vector<int32_t>& v, int32_t id) {
+    return std::find(v.begin(), v.end(), id) != v.end();
+  };
+  check(fake.made.size() == 2 && fake.made[1].size() == 32 && has(fake.made[1], 400) &&
+            has(fake.made[1], 500) && has(fake.made[1], 501) && !has(fake.made[1], 600),
+        "kGuestCompositor and kGuestActive threads are never evicted by newer kGuestApp widgets");
+
+  // Even past kMaxGuests (128), kGuestApp entries are pruned first, preserving kGuestActive & kGuestCompositor.
+  for (int32_t tid = 700; tid < 860; ++tid) {
+    fake.guests[tid] = "WidgetExt";
+    hint.add_guest_tier(tid, FrameHint::kGuestApp);
+  }
+  fake.now += 2000000000;
+  hint.report(5000000, 8333333);
+  check(!fake.set_to.empty() && has(fake.set_to.back(), 400) && has(fake.set_to.back(), 500) &&
+            has(fake.set_to.back(), 501),
+        "overflowing kMaxGuests with kGuestApp widgets never evicts kGuestCompositor or kGuestActive");
 }
 
 int main() {
@@ -1249,6 +1355,8 @@ int main() {
   test_driver_and_display_reader_classification();
   test_report_work_duration2_with_gpu();
   test_guest_cadence_and_async_reporter();
+  test_queue_tier_and_fast_core_admit();
+  test_guest_three_tier_ranking();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

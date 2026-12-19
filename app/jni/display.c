@@ -148,6 +148,7 @@ static APerformanceHintSession* g_hint_session;
 static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
 static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
 static int64_t g_hint_last_report_ns;         // last ADPF frame report timestamp (listener thread)
+static int g_hint_steady_half_rate;           // consecutive steady half-rate gaps (listener thread)
 static _Atomic int32_t g_listen_tid;
 static _Atomic int32_t g_glass_tid;
 static _Atomic int32_t g_release_tid;
@@ -1204,13 +1205,45 @@ static void serve(int fd) {
       if (g_hint_session && g_hint_report_work) {
         const int64_t now = mono_ns();
         const int64_t dt = now - t0;
-        const int resume = g_hint_last_report_ns > 0 && now - g_hint_last_report_ns > 250000000LL;
+        const int64_t gap = g_hint_last_report_ns > 0 ? now - g_hint_last_report_ns : 0;
+        const int active = gap > 0 && gap <= 50000000LL;
+        const int resume = gap > 250000000LL;
         g_hint_last_report_ns = now;
-        if (resume && g_hint_notify_workload)
-          g_hint_notify_workload(g_hint_session, true, false, "idroid-display-resume");
-        if (dt > 0) {
+        if (resume) {
+          g_hint_steady_half_rate = 0;
+          if (g_hint_notify_workload)
+            g_hint_notify_workload(g_hint_session, true, false, "idroid-display-resume");
           const int64_t boost = want > 0 ? want * 2 : dt;
-          g_hint_report_work(g_hint_session, resume && boost > dt ? boost : dt);
+          if (boost > 0) g_hint_report_work(g_hint_session, boost > dt ? boost : dt);
+        } else if (active && want > 0) {
+          const int64_t missed = want + want / 4;
+          int64_t report = dt > 0 ? dt : 0;
+          if (gap > missed) {
+            const int steady_divisor =
+                want < 12000000LL && dt < want &&
+                ((gap >= (want * 7) / 4 && gap <= (want * 9) / 4) ||
+                 (gap >= (want * 7) / 2 && gap <= (want * 9) / 2));
+            g_hint_steady_half_rate =
+                steady_divisor ? (g_hint_steady_half_rate < 16 ? g_hint_steady_half_rate + 1 : 16) : 0;
+            if (g_hint_steady_half_rate < 8) {
+              const int64_t boost = gap < want * 2 ? gap : want * 2;
+              if (boost > report) report = boost;
+            } else {
+              // Steady 60/30 Hz playback: skip sub-target reports so PowerHAL releases cleanly.
+              report = 0;
+            }
+          } else {
+            g_hint_steady_half_rate = 0;
+            const int64_t floor_ns = want + want / 8;
+            if (floor_ns > report) report = floor_ns;
+          }
+          if (report > 0) g_hint_report_work(g_hint_session, report);
+        } else {
+          g_hint_steady_half_rate = 0;
+          // Display transaction apply (~0.15 ms) is a tiny stage of the full frame period.
+          // Skip sub-target reports on idle/sparse frames so PowerHALs that couple uclamp.max
+          // to uclamp.min do not hard-cap display-listen and display-glass to minimum OPP.
+          if (dt > want && dt > 0) g_hint_report_work(g_hint_session, dt);
         }
       }
       refresh_display_placement(0);

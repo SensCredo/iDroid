@@ -112,9 +112,9 @@ class FrameHint {
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
-  // translation/display thread, a frame-critical vGPU/display-reader/driver-event thread, the
-  // host's other threads, and the library's background workers.
-  enum class ThreadKind { kWindow, kFrame, kVgpu, kHost, kLibrary };
+  // translation/display thread, a core shared vGPU/block/driver-event thread, a per-client vGPU
+  // queue worker, the host's other threads, and the library's background workers.
+  enum class ThreadKind { kWindow, kFrame, kVgpu, kQueue, kHost, kLibrary };
 
   struct Thread {
     int32_t tid = 0;
@@ -141,11 +141,12 @@ class FrameHint {
         strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0)
       return ThreadKind::kFrame;
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
-        strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker("rvg-queue", 9) ||
-        matches_worker("rvg-lane", 8) || matches_worker("rvg-helper", 10) ||
-        strncmp(comm, "rvg-surfaces-", 13) == 0 || strncmp(comm, "ImageReader-", 12) == 0 ||
+        strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker("rvg-lane", 8) ||
+        matches_worker("rvg-helper", 10) || strncmp(comm, "rvg-surfaces-", 13) == 0 ||
+        matches_worker("m2v-blocks", 10) || strncmp(comm, "ImageReader-", 12) == 0 ||
         strncmp(comm, "mali-event-hand", 15) == 0)
       return ThreadKind::kVgpu;
+    if (matches_worker("rvg-queue", 9)) return ThreadKind::kQueue;
     if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0 ||
         matches_worker("m2v-reaper", 10))
       return ThreadKind::kLibrary;
@@ -221,7 +222,11 @@ class FrameHint {
     if (unsupported_ || !load()) return;
     const int64_t now = at_ns > 0 ? at_ns : seams_.now();
     const int32_t self = reporter_tid > 0 ? reporter_tid : seams_.self();
-    if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) {
+    const bool fast_core_admit =
+        placement_scans && threads_at_ >= 0 && pending_at_ > threads_at_ &&
+        now - threads_at_ >= kFastThreadRefreshNs && now - pending_at_ <= 500000000 &&
+        pending_has_untracked_core(self);
+    if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs || fast_core_admit) {
       // Start with a live scan. After idle, keep reporting on the old session
       // until a new placement scan arrives instead of walking /proc at resume.
       if (!placement_scans || threads_at_ < 0)
@@ -257,40 +262,63 @@ class FrameHint {
       sparse_since_ = -1;
     else if (sparse_since_ < 0)
       sparse_since_ = last_report_at_;
+    // Cheap sparse updates (50..250 ms gaps such as spring deceleration tails or 10 Hz clock
+    // updates) are not running against the high-refresh target. Reporting sub-target durations
+    // on them drives PowerHALs that couple uclamp.max to uclamp.min down to a low ceiling right
+    // before the next gesture; skip the PowerHAL report while still updating idle tracking.
+    const bool sparse_cheap = gap > 0 && !active && !resume && !busy_frame(gap, actual_ns);
+    bool skip_report = sparse_cheap;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
-    // actual_ns only measures SwapEnd -> picture inside gpu-host, not the guest CPU work
-    // (SpringBoard, backboardd, foreground apps) before SwapEnd. On fast GPUs that finish
-    // SwapEnd -> picture in ~1.5-2.5 ms against a 6.25 ms 120 Hz target, passing raw actual_ns
-    // to guest_session_ drives guest uclamp_min down to near-zero mid-scroll even when the guest
-    // drops 120 Hz refreshes. Hold guest uclamp steady during on-cadence active animation and
-    // report cadence misses up to 2x target (backing off for sustained steady 60 Hz playback).
+    // actual_ns only measures SwapEnd -> picture inside gpu-host, omitting both guest CPU work
+    // before SwapEnd and gpu-host's own pre-SwapEnd command translation, flushing, and surface
+    // restoration. On PowerHALs that scale uclamp.max alongside uclamp.min, passing raw 1.5 ms
+    // durations (or even 1.0x target on leaky-integrator PIDs) caps both gpu-host and guest UI
+    // threads well below P-core capacity mid-animation. Hold active on-cadence frames at a
+    // modest headroom floor (+12.5% over target, ~84% of refresh period) and boost cadence
+    // misses up to 2x target, releasing cleanly for sustained steady half/quarter-rate playback.
+    bool missed_cadence = false;
     int64_t guest_reported_ns = reported_ns;
     if (!resume && active) {
+      const int64_t active_floor = effective_target + effective_target / 8;
       const int64_t missed_thresh = period_ns + period_ns / 4;
       if (gap > missed_thresh) {
-        const bool half_rate = period_ns < 12000000 && gap >= (period_ns * 7) / 4 &&
-                               gap <= (period_ns * 9) / 4 && actual_ns < effective_target;
-        steady_half_rate_ = half_rate ? std::min(steady_half_rate_ + 1, 16) : 0;
-        if (steady_half_rate_ < 8)
-          guest_reported_ns = std::max(reported_ns, std::min(gap, effective_target * 2));
+        const bool steady_divisor =
+            period_ns < 12000000 && actual_ns < effective_target &&
+            ((gap >= (period_ns * 7) / 4 && gap <= (period_ns * 9) / 4) ||
+             (gap >= (period_ns * 7) / 2 && gap <= (period_ns * 9) / 2));
+        steady_half_rate_ = steady_divisor ? std::min(steady_half_rate_ + 1, 16) : 0;
+        if (steady_half_rate_ < 8) {
+          missed_cadence = true;
+          const int64_t boost = std::min(gap, effective_target * 2);
+          reported_ns = std::max(reported_ns, boost);
+          guest_reported_ns = std::max(guest_reported_ns, boost);
+        } else {
+          // Sustained steady 60 Hz or 30 Hz playback on a high-refresh screen: skip sub-target
+          // reports so PowerHAL releases boost cleanly instead of clamping uclamp.max.
+          skip_report = true;
+        }
       } else {
         steady_half_rate_ = 0;
-        guest_reported_ns = std::max(reported_ns, effective_target);
+        reported_ns = std::max(reported_ns, active_floor);
+        guest_reported_ns = std::max(guest_reported_ns, active_floor);
       }
     } else {
       steady_half_rate_ = 0;
     }
     last_report_at_ = now;
-    if (session_) {
-      if (resume && seams_.notify_workload_increase)
-        seams_.notify_workload_increase(session_, true, true, "idroid-resume");
-      if (!report_with_gpu(session_, now, actual_ns, reported_ns, gpu_ns, resume, effective_target))
-        seams_.report(session_, reported_ns);
-    }
-    if (guest_session_) {
-      if (resume && seams_.notify_workload_increase)
-        seams_.notify_workload_increase(guest_session_, true, true, "idroid-resume");
-      seams_.report(guest_session_, guest_reported_ns);
+    if (!skip_report) {
+      if (session_) {
+        if (resume && seams_.notify_workload_increase)
+          seams_.notify_workload_increase(session_, true, true, "idroid-resume");
+        if (!report_with_gpu(session_, now, actual_ns, reported_ns, gpu_ns, resume, missed_cadence,
+                             effective_target))
+          seams_.report(session_, reported_ns);
+      }
+      if (guest_session_) {
+        if (resume && seams_.notify_workload_increase)
+          seams_.notify_workload_increase(guest_session_, true, true, "idroid-resume");
+        seams_.report(guest_session_, guest_reported_ns);
+      }
     }
     note(now, actual_ns, drawn);
   }
@@ -301,21 +329,38 @@ class FrameHint {
   // app's named longest ago goes, and never the compositor's, which is named once. A thread
   // named again as what it is keeps its place, and the compositor's stays the compositor's; an
   // app's thread named the compositor's is that from then on, before the apps' in rank.
+  // Guest thread ranking tiers for `guest_session_`:
+  //   kGuestApp (0): app main thread registered at launch (includes background extensions).
+  //   kGuestActive (1): GPU-active / real-time / interactive app thread (outranks idle extensions).
+  //   kGuestCompositor (2): display compositor threads (always kept first, never evicted).
+  static constexpr uint8_t kGuestApp = 0;
+  static constexpr uint8_t kGuestActive = 1;
+  static constexpr uint8_t kGuestCompositor = 2;
+
   void add_guest(int32_t tid, bool compositor = false) {
+    add_guest_tier(tid, compositor ? kGuestCompositor : kGuestApp);
+  }
+
+  void add_guest_tier(int32_t tid, uint8_t tier) {
+    if (tier > kGuestCompositor) tier = kGuestCompositor;
     char comm[64] = {};
     std::lock_guard<std::mutex> hold(lock_);
     if (!seams_.guest_comm(tid, comm)) return;
     for (auto it = guests_.begin(); it != guests_.end(); ++it) {
       if (it->tid != tid) continue;
-      if (it->comm == comm && (it->compositor || !compositor)) return;  // nothing new
+      if (it->comm == comm && it->tier >= tier) return;  // nothing new
       guests_.erase(it);
       break;
     }
-    guests_.push_back({tid, comm, compositor});
+    guests_.push_back({tid, comm, tier});
     if (guests_.size() > kMaxGuests) prune_guests();
     if (guests_.size() > kMaxGuests) {
-      auto app = std::find_if(guests_.begin(), guests_.end(), [](const Guest& guest) { return !guest.compositor; });
-      guests_.erase(app != guests_.end() ? app : guests_.begin());
+      auto victim = std::find_if(guests_.begin(), guests_.end(),
+                                 [](const Guest& guest) { return guest.tier == kGuestApp; });
+      if (victim == guests_.end())
+        victim = std::find_if(guests_.begin(), guests_.end(),
+                              [](const Guest& guest) { return guest.tier < kGuestCompositor; });
+      guests_.erase(victim != guests_.end() ? victim : guests_.begin());
     }
     guests_changed_ = true;
   }
@@ -323,6 +368,7 @@ class FrameHint {
  private:
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
+  static constexpr int64_t kFastThreadRefreshNs = 250000000;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
   // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
@@ -432,7 +478,7 @@ class FrameHint {
   // Reports CPU + GPU breakdown via API 35 reportActualWorkDuration2 when available and
   // gpu_ns > 0. Returns false if unavailable or refused so the caller falls back to report().
   bool report_with_gpu(void* session, int64_t now, int64_t actual_ns, int64_t reported_ns,
-                       int64_t gpu_ns, bool resume, int64_t effective_target) {
+                       int64_t gpu_ns, bool resume, bool missed_cadence, int64_t effective_target) {
     if (report2_disabled_ || gpu_ns <= 0) return false;
     if (!seams_.report2 || !seams_.work_duration_create || !seams_.work_duration_release ||
         !seams_.work_duration_set_start || !seams_.work_duration_set_total ||
@@ -446,7 +492,9 @@ class FrameHint {
       }
     }
     const int64_t start_ns = now > actual_ns ? now - actual_ns : 1;
-    const int64_t reported_gpu_ns = resume ? std::max(gpu_ns, effective_target * 2) : gpu_ns;
+    const int64_t reported_gpu_ns =
+        resume ? std::max(gpu_ns, effective_target * 2)
+               : (missed_cadence ? std::max(gpu_ns, reported_ns) : gpu_ns);
     const int64_t total_ns = std::max(reported_ns, reported_gpu_ns);
     seams_.work_duration_set_start(work_duration_, start_ns);
     seams_.work_duration_set_total(work_duration_, total_ns);
@@ -513,14 +561,29 @@ class FrameHint {
     return tids;
   }
 
+  // True when a fresh placement snapshot holds a newly arrived core window/frame/vgpu thread
+  // (such as rvg-lane-* or rvg-ring0-* spawned during an app launch/transition) not yet in `all_`.
+  bool pending_has_untracked_core(int32_t self) const {
+    if (!session_ || pending_.empty()) return false;
+    for (const Thread& t : pending_) {
+      if (std::binary_search(tids_.begin(), tids_.end(), t.tid)) continue;
+      if (t.tid == self && self != reporter_) return true;
+      if (std::binary_search(all_.begin(), all_.end(), t.tid)) continue;
+      const ThreadKind kind = classify_comm(t.comm.c_str());
+      if (kind == ThreadKind::kWindow || kind == ThreadKind::kFrame || kind == ThreadKind::kVgpu)
+        return true;
+    }
+    return false;
+  }
+
   // Rank eligible threads (excluding kLibrary) using the already-captured classification: the
   // thread reporting the frame, the window thread that draws it, the core translation/display
-  // threads, the frame-critical vGPU, display-reader, and driver-event threads, then the host's
-  // other threads. Within each group keep current members ahead of new arrivals, so a new thread
-  // of a tier can replace a lower tier without displacing a peer.
+  // threads, the core shared vGPU/block/driver-event threads, per-client vGPU queue threads,
+  // then the host's other threads. Within each group keep current members ahead of new arrivals,
+  // so a new thread of a tier can replace a lower tier without displacing a peer.
   std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified) const {
     std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_vgpu,
-        fresh_vgpu, held_host, fresh_host;
+        fresh_vgpu, held_queue, fresh_queue, held_host, fresh_host;
     std::vector<int32_t> chosen;
     for (const ClassifiedThread& entry : classified) {
       if (entry.is_self) {
@@ -539,6 +602,9 @@ class FrameHint {
         case ThreadKind::kVgpu:
           list = held ? &held_vgpu : &fresh_vgpu;
           break;
+        case ThreadKind::kQueue:
+          list = held ? &held_queue : &fresh_queue;
+          break;
         case ThreadKind::kLibrary:
           continue;
         case ThreadKind::kHost:
@@ -548,7 +614,7 @@ class FrameHint {
       list->push_back(entry.tid);
     }
     for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_vgpu,
-                             &fresh_vgpu, &held_host, &fresh_host})
+                             &fresh_vgpu, &held_queue, &fresh_queue, &held_host, &fresh_host})
       chosen.insert(chosen.end(), list->begin(), list->end());
     return chosen;
   }
@@ -680,13 +746,13 @@ class FrameHint {
   }
 
   // The order the guest's session takes iOS's threads in where it takes fewer than all: the
-  // compositor's, which every frame crosses, then the apps' from the one named last.
+  // compositor's, then GPU-active / interactive apps', then launch-only apps' from the one named last.
   std::vector<int32_t> ranked_guests() const {
     std::vector<int32_t> ranked;
     ranked.reserve(guests_.size());
-    for (bool compositor : {true, false})
+    for (uint8_t tier : {kGuestCompositor, kGuestActive, kGuestApp})
       for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
-        if (it->compositor == compositor) ranked.push_back(it->tid);
+        if (it->tier == tier) ranked.push_back(it->tid);
     return ranked;
   }
 
@@ -798,7 +864,7 @@ class FrameHint {
   struct Guest {
     int32_t tid;
     std::string comm;  // as named: another name is another thread
-    bool compositor;   // the thread that gives the compositor's swaps, not an app's main thread
+    uint8_t tier;      // kGuestApp (0), kGuestActive (1), kGuestCompositor (2)
   };
   std::vector<Guest> guests_;         // iOS's threads that carry the frame, oldest named first
   bool guests_changed_ = false;       // named since the guest's session was last brought up to date

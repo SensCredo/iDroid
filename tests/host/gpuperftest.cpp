@@ -544,9 +544,13 @@ void test_frame_thread_names() {
   check(GpuPerf::is_frame_thread("gpu-service") && GpuPerf::is_frame_thread("display-link"),
         "the host's service thread and the display relay's");
   for (const char* comm : {"rvg-control", "rvg-refresh", "rvg-ring0-0", "rvg-surfaces-0",
-                           "rvg-lane-0", "rvg-queue-0", "rvg-lane", "rvg-queue\n",
-                           "rvg-helper", "rvg-helper\n", "ImageReader-117", "mali-event-hand"}) {
+                           "rvg-lane-0", "rvg-lane", "rvg-helper", "rvg-helper\n",
+                           "m2v-blocks", "m2v-blocks\n", "ImageReader-117", "mali-event-hand"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
+    check(GpuPerf::is_frame_thread(comm), comm);
+  }
+  for (const char* comm : {"rvg-queue-0", "rvg-queue\n"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kQueue, comm);
     check(GpuPerf::is_frame_thread(comm), comm);
   }
   for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-event-waits",

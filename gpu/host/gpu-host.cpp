@@ -767,7 +767,7 @@ class Host {
           break;
         case gpulink::kFrameThread:
           rp.result = frame_thread(fd, rq.scalars_in ? static_cast<int32_t>(rq.in[0]) : 0,
-                                   rq.scalars_in > 1 && rq.in[1] == 1);
+                                   rq.scalars_in > 1 ? static_cast<uint32_t>(rq.in[1]) : 0u);
           break;
         case gpulink::kEventExport:
         case gpulink::kEventImport:
@@ -1485,16 +1485,18 @@ class Host {
     return complete.status;
   }
 
-  // A thread of iOS's that carries the frame (kFrameThread), the caller's own, `compositor`
-  // where it gives the compositor's swaps: it joins the frame hint (frame_hint.hpp).
-  int32_t frame_thread(int fd, int32_t tid, bool compositor) {
+  // A thread of iOS's that carries the frame (kFrameThread), the caller's own.
+  // `role`: 0 = app launch thread, 1 = display compositor, 2 = active GPU/interactive app thread.
+  int32_t frame_thread(int fd, int32_t tid, uint32_t role) {
     ucred cred = {};
     socklen_t len = sizeof cred;
     char task[64];
     if (tid <= 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return kIOReturnBadArgument;
     snprintf(task, sizeof task, "/proc/%d/task/%d", cred.pid, tid);
     if (access(task, F_OK) != 0) return kIOReturnBadArgument;
-    if (g_frame_hint) enqueue_hint_guest(tid, compositor);
+    const uint8_t tier = role == 1 ? FrameHint::kGuestCompositor
+                                   : (role == 2 ? FrameHint::kGuestActive : FrameHint::kGuestApp);
+    if (g_frame_hint) enqueue_hint_guest(tid, tier);
     return kIOReturnSuccess;
   }
 
@@ -3943,7 +3945,7 @@ class Host {
   struct HintEvent {
     bool is_guest = false;
     int32_t tid = 0;
-    bool compositor = false;
+    uint8_t guest_tier = 0;
     int64_t actual_ns = 0;
     int64_t period_ns = 0;
     bool drawn = true;
@@ -3952,14 +3954,14 @@ class Host {
     int64_t at_ns = 0;
   };
 
-  void enqueue_hint_guest(int32_t tid, bool compositor) {
+  void enqueue_hint_guest(int32_t tid, uint8_t tier) {
     {
       std::lock_guard<std::mutex> hold(hint_lock_);
       if (hint_queue_.size() >= 64) return;
       HintEvent ev;
       ev.is_guest = true;
       ev.tid = tid;
-      ev.compositor = compositor;
+      ev.guest_tier = tier;
       hint_queue_.push_back(ev);
     }
     hint_cv_.notify_one();
@@ -4003,7 +4005,7 @@ class Host {
         hint_queue_.pop_front();
       }
       if (ev.is_guest) {
-        frame_hint_.add_guest(ev.tid, ev.compositor);
+        frame_hint_.add_guest_tier(ev.tid, ev.guest_tier);
       } else {
         frame_hint_.report(ev.actual_ns, ev.period_ns, ev.drawn, ev.placement_scans, ev.gpu_ns,
                            ev.tid, ev.at_ns);

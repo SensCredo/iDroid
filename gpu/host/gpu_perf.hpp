@@ -375,7 +375,8 @@ class GpuPerf {
   static bool is_frame_thread(const std::string& comm) {
     const auto kind = FrameHint::classify_comm(comm.c_str());
     return kind == FrameHint::ThreadKind::kWindow || kind == FrameHint::ThreadKind::kFrame ||
-           kind == FrameHint::ThreadKind::kVgpu || comm.compare(0, 11, "gpu-client-") == 0;
+           kind == FrameHint::ThreadKind::kVgpu || kind == FrameHint::ThreadKind::kQueue ||
+           comm.compare(0, 11, "gpu-client-") == 0;
   }
 
   // Whether `comm` is a background shader compile pool thread: lowered to nice +4 without P-core
