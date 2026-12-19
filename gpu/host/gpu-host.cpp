@@ -648,7 +648,7 @@ class Host {
           if (!display) {
             display = true;
             pthread_setname_np(pthread_self(), "display-link-rx");
-            perf_.boost_tid(static_cast<int32_t>(syscall(SYS_gettid)), -8, true);
+            perf_.place_thread(static_cast<int32_t>(syscall(SYS_gettid)), "display-link-rx");
           }
           uint64_t now = 0;
           const double start = g_verbose ? trace_now_ms() : 0;
@@ -1050,7 +1050,7 @@ class Host {
     // register write too.
     std::lock_guard<std::mutex> hold(h->irq_lock_);
     h->raised_++;
-    h->irq_changed_.notify_all();
+    h->irq_changed_.notify_one();
   }
 
   // The framebuffer driver's interrupt service: the control ring's answers taken and handed to
@@ -1063,18 +1063,21 @@ class Host {
     apply_placement();
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
+    struct PendingReply {
+      uint64_t seqno;
+      uint32_t type;
+      std::vector<uint8_t> bytes;
+    };
+    std::vector<PendingReply> pending_replies;
+    pending_replies.reserve(64);
+    std::vector<std::string> deferred_logs;
     for (;;) {
       {
         std::unique_lock<std::mutex> hold(irq_lock_);
         irq_changed_.wait(hold, [&] { return raised_ != serviced; });
         serviced = raised_;
       }
-      struct PendingReply {
-        uint64_t seqno;
-        uint32_t type;
-        std::vector<uint8_t> bytes;
-      };
-      std::vector<PendingReply> pending_replies;
+      pending_replies.clear();
       bool copied = false;
       auto flush_control = [&]() {
         if (copied) {
@@ -1176,7 +1179,7 @@ class Host {
         if (load64(ring0_complete() + kProducer) == consumed_) break;
       }
       take_display_ring();
-      std::vector<std::string> deferred_logs;
+      deferred_logs.clear();
       {
         std::lock_guard<std::mutex> hold(lock_);
         for (auto& [id, c] : clients_) {
@@ -2671,20 +2674,26 @@ class Host {
           moved = true;
         }
         RgfxCbComplete done;
-        if (g_verbose && words[1] >= sizeof done) {
+        if (words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
-          note_delivery(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
-          note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
-          if (g_trace) {
-            std::lock_guard<std::mutex> tracing(trace_lock_);
-            if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
-            auto it = posted_text_.find({q.create.obj_id, h.seqno});
-            deferred_logs->push_back(format_log(
-                "cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
-                (static_cast<double>(done.gpu_start_ns) - static_cast<double>(trace_base_ns_)) / 1e6,
-                (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?"));
-            if (it != posted_text_.end()) posted_text_.erase(it);
-            if (posted_text_.size() > 4096) posted_text_.clear();
+          if (done.gpu_start_ns && done.gpu_end_ns > done.gpu_start_ns) {
+            const uint64_t dur = done.gpu_end_ns - done.gpu_start_ns;
+            if (dur < 1000000000ull) frame_gpu_ns_.fetch_add(dur, std::memory_order_relaxed);
+          }
+          if (g_verbose) {
+            note_delivery(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
+            note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
+            if (g_trace) {
+              std::lock_guard<std::mutex> tracing(trace_lock_);
+              if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
+              auto it = posted_text_.find({q.create.obj_id, h.seqno});
+              deferred_logs->push_back(format_log(
+                  "cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
+                  (static_cast<double>(done.gpu_start_ns) - static_cast<double>(trace_base_ns_)) / 1e6,
+                  (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?"));
+              if (it != posted_text_.end()) posted_text_.erase(it);
+              if (posted_text_.size() > 4096) posted_text_.clear();
+            }
           }
         }
       }
@@ -3710,8 +3719,10 @@ class Host {
         (void)write(placement_fd_, &request, sizeof request);
       }
     }
+    const uint64_t gpu_ns = frame_gpu_ns_.exchange(0, std::memory_order_relaxed);
     if (actual_ns && period_ns && g_frame_hint)
-      frame_hint_.report(actual_ns, static_cast<int64_t>(period_ns), drawn, placement_fd_ >= 0);
+      frame_hint_.report(actual_ns, static_cast<int64_t>(period_ns), drawn, placement_fd_ >= 0,
+                         static_cast<int64_t>(std::min<uint64_t>(gpu_ns, 999999999ull)));
     return kIOReturnSuccess;
   }
 
@@ -3925,6 +3936,7 @@ class Host {
   static constexpr int kHiddenPresentWaitMs = 500;  // paces backgrounded-app presents to ~2 Hz while keeping panel-link fallback alive
   int present_drawn_ms_ = kPresentDrawnMs;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
+  std::atomic<uint64_t> frame_gpu_ns_{0};  // GPU execution time accumulated since the last present
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
   std::atomic<uint64_t> hide_epoch_{0};  // advanced under present_lock_, sampled before waiting

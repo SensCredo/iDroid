@@ -1272,6 +1272,43 @@ void test_compile_thread_refusal() {
         "once background nice succeeds it is recorded and not retried again");
 }
 
+void test_dimensity9500_mt6993_plan_and_hotplug() {
+  Fake fake;
+  g = &fake;
+  // Dimensity 9500 (MT6993, vivo X300 Pro): 4x C1-Pro @ 2.7 GHz, 3x C1-Premium @ 3.5 GHz,
+  // 1x C1-Ultra @ 4.21 GHz.
+  fake.policies = {{2700000, {0, 1, 2, 3}}, {3500000, {4, 5, 6}}, {4210000, {7}}};
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.threads = {{401, "display-link-rx"}, {402, "m2v-submit"}, {403, "rvg-compile-0"}};
+  GpuPerf perf(seam_say, test_seams());
+  perf.init();
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+        "Dimensity 9500 (MT6993) selects 4 performance cores (4-7) above 2.7 GHz");
+  fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(50));
+  check(perf.place_thread(401, "display-link-rx"),
+        "display-link-rx places directly via place_thread");
+  check(fake.pins.size() == 1 && joined(fake.pins.back().second) == "4,5,6,7",
+        "display-link-rx pins to MT6993 P cores 4-7");
+  // Prime core 7 hotplugged offline (policy7 disappears / EBUSY): retained hardware topology
+  // keeps 4-P-core classification and pins live threads to 4,5,6 (3 live P cores >= floor 3).
+  fake.policies = {{2700000, {0, 1, 2, 3}}, {3500000, {4, 5, 6}}};
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6",
+        "MT6993 with prime core 7 offline retains 4-P hardware topology and pins to 4-6");
+  check(joined(fake.affinities[401]) == "4,5,6" && joined(fake.affinities[402]) == "4,5,6",
+        "place_thread-registered display-link-rx tracks hotplug repinning alongside scanned threads");
+  // Prime core 7 returns online: repin back to 4,5,6,7.
+  fake.policies = {{2700000, {0, 1, 2, 3}}, {3500000, {4, 5, 6}}, {4210000, {7}}};
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7" &&
+            joined(fake.affinities[401]) == "4,5,6,7",
+        "MT6993 recovers full 4-7 P-core affinity when prime core returns online");
+}
+
 }  // namespace
 
 int main() {
@@ -1301,6 +1338,7 @@ int main() {
   test_managed_affinity_recycled_tids_and_client_rename();
   test_compile_thread_deprioritized();
   test_compile_thread_refusal();
+  test_dimensity9500_mt6993_plan_and_hotplug();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }

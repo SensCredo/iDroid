@@ -242,6 +242,23 @@ int main() {
               has_exact_cpus(r431_off.all_mask, {0, 1, 2, 3, 4, 5, 6, 7}),
           "3-cluster with offline prime CPU 7 preserves 4 P / 4 E and full masks");
 
+    // 3-cluster 4+3+1 all-big-core layout (Dimensity 9500 / MT6993: 2.7 / 3.5 / 4.21 GHz)
+    const cpu_topo::Policy p_mt6993[] = {
+        make_policy(2700000, "0-3"),
+        make_policy(3500000, "4-6"),
+        make_policy(4210000, "7"),
+    };
+    const cpu_topo::Info r_mt6993 = cpu_topo::classify(8, p_mt6993, 3);
+    check(r_mt6993.total == 8 && r_mt6993.heterogeneous && r_mt6993.p_cpus == 4 &&
+              r_mt6993.e_cpus == 4 && has_exact_cpus(r_mt6993.e_mask, {0, 1, 2, 3}) &&
+              has_exact_cpus(r_mt6993.p_mask, {4, 5, 6, 7}),
+          "Dimensity 9500 (MT6993) 2.7/3.5/4.21 GHz -> 4 P / 4 E");
+    const cpu_topo::Info r_mt6993_off = cpu_topo::classify(8, p_mt6993, 2, &online_0_6);
+    check(r_mt6993_off.total == 8 && r_mt6993_off.heterogeneous && r_mt6993_off.p_cpus == 4 &&
+              r_mt6993_off.e_cpus == 4 && has_exact_cpus(r_mt6993_off.e_mask, {0, 1, 2, 3}) &&
+              has_exact_cpus(r_mt6993_off.p_mask, {4, 5, 6, 7}),
+          "Dimensity 9500 with offline prime CPU 7 preserves 4 P / 4 E");
+
     // 2P + 6E layout (Snapdragon 8 Elite / Oryon) with one P-core offline
     const cpu_topo::Policy p26_off[] = {
         make_policy(3532800, "0-5"),

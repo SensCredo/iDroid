@@ -37,6 +37,13 @@ struct Fake {
   bool drop_refused_tid_on_next_scan = false;         // remove refuse_tid after first refusal
   int creates = 0, sets = 0, closes = 0, scans = 0;
   std::vector<int64_t> targets, reports;
+  struct WorkDurationSample {
+    int64_t start = 0, total = 0, cpu = 0, gpu = 0;
+  };
+  WorkDurationSample current_wd;
+  int wd_creates = 0, wd_releases = 0;
+  int report2_rc = 0;
+  std::vector<WorkDurationSample> reports2;
   struct WorkloadIncrease {
     bool cpu;
     bool gpu;
@@ -99,6 +106,20 @@ void* seam_create(void*, const int32_t* tids, size_t size, int64_t) {
 }
 int seam_update_target(void*, int64_t target) { g->targets.push_back(target); return 0; }
 int seam_report(void*, int64_t actual) { g->reports.push_back(actual); return 0; }
+void* seam_wd_create() {
+  ++g->wd_creates;
+  return &g->current_wd;
+}
+void seam_wd_release(void*) { ++g->wd_releases; }
+void seam_wd_set_start(void* wd, int64_t ns) { static_cast<Fake::WorkDurationSample*>(wd)->start = ns; }
+void seam_wd_set_total(void* wd, int64_t ns) { static_cast<Fake::WorkDurationSample*>(wd)->total = ns; }
+void seam_wd_set_cpu(void* wd, int64_t ns) { static_cast<Fake::WorkDurationSample*>(wd)->cpu = ns; }
+void seam_wd_set_gpu(void* wd, int64_t ns) { static_cast<Fake::WorkDurationSample*>(wd)->gpu = ns; }
+int seam_report2(void*, void* wd) {
+  if (g->report2_rc != 0) return g->report2_rc;
+  g->reports2.push_back(*static_cast<Fake::WorkDurationSample*>(wd));
+  return 0;
+}
 void seam_close(void*) { ++g->closes; }
 int seam_set_threads(void*, const pid_t* tids, size_t size) {
   ++g->sets;
@@ -1092,6 +1113,54 @@ void test_no_hal_no_guest_session() {
         "without a HAL, no session of iOS's threads is asked for");
 }
 
+void test_report_work_duration2_with_gpu() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  fake.guests = {{500, "SpringBoard"}};
+  fake.now = 100000000;
+  FrameHint::Seams seams = test_seams();
+  seams.report2 = seam_report2;
+  seams.work_duration_create = seam_wd_create;
+  seams.work_duration_release = seam_wd_release;
+  seams.work_duration_set_start = seam_wd_set_start;
+  seams.work_duration_set_total = seam_wd_set_total;
+  seams.work_duration_set_cpu = seam_wd_set_cpu;
+  seams.work_duration_set_gpu = seam_wd_set_gpu;
+  {
+    FrameHint hint(seam_say, seams, &fake);
+    hint.add_guest(500);
+    // Active 120 Hz frame with GPU duration: gpu-host uses report2, guest session stays scalar.
+    hint.report(4000000, 8333333, true, false, 6500000);
+    check(fake.wd_creates == 1 && fake.reports2.size() == 1 && fake.reports.size() == 1,
+          "report2 reports CPU+GPU breakdown for gpu-host while guest session stays scalar");
+    check(fake.reports2[0].start == 96000000 && fake.reports2[0].cpu == 4000000 &&
+              fake.reports2[0].gpu == 6500000 && fake.reports2[0].total == 6500000,
+          "report2 sets positive start, CPU, GPU, and max(CPU, GPU) total durations");
+    // Zero GPU duration falls back cleanly to scalar report without calling report2.
+    fake.now += 8333333;
+    hint.report(3500000, 8333333, true, false, 0);
+    check(fake.reports2.size() == 1 && fake.reports.size() == 3 && fake.reports[1] == 3500000,
+          "zero GPU duration uses scalar report");
+    // Idle resume (>250 ms) boosts both CPU and GPU durations against 2x target (12.5 ms).
+    fake.now += 300000000;
+    hint.report(3000000, 8000000, true, false, 2000000);
+    check(fake.reports2.size() == 2 && fake.reports2[1].cpu == 12000000 &&
+              fake.reports2[1].gpu == 12000000 && fake.reports2[1].total == 12000000,
+          "idle resume boosts both CPU and GPU work durations in report2");
+    // Repeated report2 refusals fall back to scalar report immediately and disable report2 after 3 failures.
+    fake.report2_rc = -1;
+    for (int i = 0; i < 4; ++i) {
+      fake.now += 8000000;
+      hint.report(4100000, 8000000, true, false, 5000000);
+    }
+    check(fake.reports2.size() == 2 && logged("reportActualWorkDuration2 refused") == 1 &&
+              fake.reports.size() == 12,
+          "three report2 refusals fall back to scalar reports and log once");
+  }
+  check(fake.wd_releases == 1, "FrameHint destructor releases AWorkDuration");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -1123,6 +1192,7 @@ int main() {
   test_guest_compositor_stays();
   test_no_hal_no_guest_session();
   test_driver_and_display_reader_classification();
+  test_report_work_duration2_with_gpu();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

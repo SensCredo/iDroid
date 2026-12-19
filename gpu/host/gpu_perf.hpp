@@ -603,27 +603,44 @@ class GpuPerf {
   }
 
   // The CPU's cpufreq policies: each policy's top frequency and the CPUs it names.
+  // Uses cpuinfo_max_freq uniformly when every readable policy provides it, else falls back
+  // uniformly to scaling_max_freq (never mixing the two sources).
   static std::vector<GpuPolicy> sysfs_policies() {
-    std::vector<GpuPolicy> policies;
+    struct Raw {
+      long ci_khz = 0, sc_khz = 0;
+      std::vector<int> cpus;
+    };
+    std::vector<Raw> raw;
+    bool all_ci = true, all_sc = true;
     DIR* d = opendir("/sys/devices/system/cpu/cpufreq");
-    if (!d) return policies;
+    if (!d) return {};
     while (dirent* e = readdir(d)) {
       if (strncmp(e->d_name, "policy", 6) != 0) continue;
       char path[256];
-      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%.32s/cpuinfo_max_freq",
-               e->d_name);
-      long khz = read_number(path);
-      if (khz <= 0) continue;
       snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%.32s/related_cpus", e->d_name);
       std::string cpus = read_text(path);
-      if (cpus.empty()) continue;
-      GpuPolicy p;
-      p.max_khz = khz;
-      p.cpus = gpu_parse_cpulist(cpus.c_str());
-      if (p.cpus.empty()) continue;
-      policies.push_back(std::move(p));
+      if (cpus.empty()) {
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%.32s/affected_cpus", e->d_name);
+        cpus = read_text(path);
+      }
+      std::vector<int> parsed = gpu_parse_cpulist(cpus.c_str());
+      if (parsed.empty()) continue;
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%.32s/cpuinfo_max_freq",
+               e->d_name);
+      const long ci = read_number(path);
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%.32s/scaling_max_freq",
+               e->d_name);
+      const long sc = read_number(path);
+      if (ci <= 0 && sc <= 0) continue;
+      if (ci <= 0) all_ci = false;
+      if (sc <= 0) all_sc = false;
+      raw.push_back({ci, sc, std::move(parsed)});
     }
     closedir(d);
+    std::vector<GpuPolicy> policies;
+    if (!all_ci && !all_sc) return policies;
+    policies.reserve(raw.size());
+    for (Raw& r : raw) policies.push_back({all_ci ? r.ci_khz : r.sc_khz, std::move(r.cpus)});
     return policies;
   }
 

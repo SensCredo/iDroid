@@ -100,6 +100,10 @@ class FrameHint {
   using CreateSession = void* (*)(void* manager, const int32_t* tids, size_t size, int64_t target_ns);
   using UpdateTarget = int (*)(void* session, int64_t target_ns);
   using ReportActual = int (*)(void* session, int64_t actual_ns);
+  using ReportActual2 = int (*)(void* session, void* work_duration);
+  using WorkDurationCreate = void* (*)();
+  using WorkDurationRelease = void (*)(void* work_duration);
+  using WorkDurationSet = void (*)(void* work_duration, int64_t nanos);
   using CloseSession = void (*)(void* session);
   using SetThreads = int (*)(void* session, const pid_t* tids, size_t size);
   using MaxThreads = int (*)(void* manager);
@@ -160,6 +164,13 @@ class FrameHint {
     CreateSession create = nullptr;
     UpdateTarget update_target = nullptr;
     ReportActual report = nullptr;
+    ReportActual2 report2 = nullptr;
+    WorkDurationCreate work_duration_create = nullptr;
+    WorkDurationRelease work_duration_release = nullptr;
+    WorkDurationSet work_duration_set_start = nullptr;
+    WorkDurationSet work_duration_set_total = nullptr;
+    WorkDurationSet work_duration_set_cpu = nullptr;
+    WorkDurationSet work_duration_set_gpu = nullptr;
     CloseSession close = nullptr;
     SetThreads set_threads = nullptr;
     MaxThreads max_threads = nullptr;
@@ -177,6 +188,10 @@ class FrameHint {
     loaded_ = true;
   }
 
+  ~FrameHint() {
+    if (work_duration_ && seams_.work_duration_release) seams_.work_duration_release(work_duration_);
+  }
+
   // The placement scan has already read every comm. Pass its result to the
   // reporting thread, which owns the session and knows its own priority in it.
   // Queue creation must not wait for an Android hint call.
@@ -192,9 +207,14 @@ class FrameHint {
   // A present against a refresh of `period_ns`: `actual_ns` after the compositor's swap for a
   // frame the window drew (`drawn`), or the elapsed time until the present wait timed out. Both
   // durations reach the hint service; only confirmed draws are logged as swap-to-picture times.
+  // When `gpu_ns` is positive and Android 15+ AWorkDuration / reportActualWorkDuration2 are
+  // available, the GPU host's own session reports both CPU and GPU durations so the power HAL
+  // can scale GPU clocks alongside CPU uclamp.
   // Nothing for a time of none, or one a second or more (a guest that stood still, not a frame).
-  void report(int64_t actual_ns, int64_t period_ns, bool drawn = true, bool placement_scans = false) {
+  void report(int64_t actual_ns, int64_t period_ns, bool drawn = true, bool placement_scans = false,
+              int64_t gpu_ns = 0) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
+    if (gpu_ns < 0 || gpu_ns >= kSecondNs) gpu_ns = 0;
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || !load()) return;
     const int64_t now = seams_.now();
@@ -236,11 +256,16 @@ class FrameHint {
       sparse_since_ = last_report_at_;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
-    for (void* session : {session_, guest_session_}) {
-      if (!session) continue;
+    if (session_) {
       if (resume && seams_.notify_workload_increase)
-        seams_.notify_workload_increase(session, true, true, "idroid-resume");
-      seams_.report(session, reported_ns);
+        seams_.notify_workload_increase(session_, true, true, "idroid-resume");
+      if (!report_with_gpu(session_, now, actual_ns, reported_ns, gpu_ns, resume, effective_target))
+        seams_.report(session_, reported_ns);
+    }
+    if (guest_session_) {
+      if (resume && seams_.notify_workload_increase)
+        seams_.notify_workload_increase(guest_session_, true, true, "idroid-resume");
+      seams_.report(guest_session_, reported_ns);
     }
     note(now, actual_ns, drawn);
   }
@@ -347,6 +372,21 @@ class FrameHint {
     seams_.set_threads = reinterpret_cast<SetThreads>(dlsym(lib, "APerformanceHint_setThreads"));
     seams_.preferred_rate =
         reinterpret_cast<PreferredRate>(dlsym(lib, "APerformanceHint_getPreferredUpdateRateNanos"));
+    // Introduced in API 35 (Android 15): CPU + GPU work duration breakdown.
+    seams_.report2 =
+        reinterpret_cast<ReportActual2>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
+    seams_.work_duration_create =
+        reinterpret_cast<WorkDurationCreate>(dlsym(lib, "AWorkDuration_create"));
+    seams_.work_duration_release =
+        reinterpret_cast<WorkDurationRelease>(dlsym(lib, "AWorkDuration_release"));
+    seams_.work_duration_set_start = reinterpret_cast<WorkDurationSet>(
+        dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+    seams_.work_duration_set_total =
+        reinterpret_cast<WorkDurationSet>(dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
+    seams_.work_duration_set_cpu =
+        reinterpret_cast<WorkDurationSet>(dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
+    seams_.work_duration_set_gpu =
+        reinterpret_cast<WorkDurationSet>(dlsym(lib, "AWorkDuration_setActualGpuDurationNanos"));
     // Introduced in API 36.
     seams_.max_threads =
         reinterpret_cast<MaxThreads>(dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount"));
@@ -362,6 +402,40 @@ class FrameHint {
       return false;
     }
     return true;
+  }
+
+  // Reports CPU + GPU breakdown via API 35 reportActualWorkDuration2 when available and
+  // gpu_ns > 0. Returns false if unavailable or refused so the caller falls back to report().
+  bool report_with_gpu(void* session, int64_t now, int64_t actual_ns, int64_t reported_ns,
+                       int64_t gpu_ns, bool resume, int64_t effective_target) {
+    if (report2_disabled_ || gpu_ns <= 0) return false;
+    if (!seams_.report2 || !seams_.work_duration_create || !seams_.work_duration_release ||
+        !seams_.work_duration_set_start || !seams_.work_duration_set_total ||
+        !seams_.work_duration_set_cpu || !seams_.work_duration_set_gpu)
+      return false;
+    if (!work_duration_) {
+      work_duration_ = seams_.work_duration_create();
+      if (!work_duration_) {
+        report2_disabled_ = true;
+        return false;
+      }
+    }
+    const int64_t start_ns = now > actual_ns ? now - actual_ns : 1;
+    const int64_t reported_gpu_ns = resume ? std::max(gpu_ns, effective_target * 2) : gpu_ns;
+    const int64_t total_ns = std::max(reported_ns, reported_gpu_ns);
+    seams_.work_duration_set_start(work_duration_, start_ns);
+    seams_.work_duration_set_total(work_duration_, total_ns);
+    seams_.work_duration_set_cpu(work_duration_, reported_ns);
+    seams_.work_duration_set_gpu(work_duration_, reported_gpu_ns);
+    if (seams_.report2(session, work_duration_) == 0) {
+      report2_failures_ = 0;
+      return true;
+    }
+    if (++report2_failures_ >= 3) {
+      report2_disabled_ = true;
+      say_("the frame hint: reportActualWorkDuration2 refused; using scalar reports");
+    }
+    return false;
   }
 
   // An optional fallback size for a refused session.
@@ -694,6 +768,9 @@ class FrameHint {
   bool unsupported_ = false;  // the power HAL has no hint sessions: nothing more is tried
   void* manager_ = nullptr;
   void* session_ = nullptr;
+  void* work_duration_ = nullptr;
+  int report2_failures_ = 0;
+  bool report2_disabled_ = false;
   std::vector<int32_t> tids_;  // the session's, sorted
   struct Guest {
     int32_t tid;
