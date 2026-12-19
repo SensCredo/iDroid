@@ -35,14 +35,19 @@ void map_shared_cache(const char* guest_dir);
 // remaps the writable subcache data segments; otherwise performs a full vm::reset +
 // map_shared_cache.
 void reset_and_map_shared_cache(const char* guest_dir);
-// A PACGA in the shared cache's code that trapped (a host without FEAT_PAuth, which
-// ikernel then emulates): rewrites it to a branch into a stub that computes the same code
-// without a signal (kernel/pacga.h). Called from the SIGILL handler; does nothing where no
-// stub region is in reach, the site is not the cache's code, or another thread is patching.
+// A PACGA in shared-cache or non-cache Mach-O code that trapped (a host without
+// FEAT_PAuth, which ikernel then emulates): rewrites it to a branch into a stub that
+// computes the same code without a signal (kernel/pacga.h). Called from the SIGILL
+// handler; does nothing where no stub region is in reach, the site is not patchable code,
+// or another thread is patching.
 void patch_pacga(uint64_t site, uint32_t insn);
-// True when `insn` at `site` in the shared cache's code is a `B` into a published PACGA
-// stub (another thread rewrote the PACGA after this thread trapped on it).
+// True when `insn` at `site` is a `B` into a published PACGA stub (another thread
+// rewrote the PACGA after this thread trapped on it).
 bool is_pacga_branch(uint64_t site, uint32_t insn);
+// Clears the PACGA patching lock in a forked child; dynamic stub regions stay valid.
+void reset_pacga_after_fork();
+// Drops per-process dynamic PACGA stub region tracking on exec (vm::reset unmaps them).
+void forget_dyn_pacga_regions();
 
 struct Image {
   uint64_t mh = 0;  // address of the image's mach_header_64

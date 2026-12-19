@@ -31,5 +31,8 @@ void forget(uint64_t addr, uint64_t len);
 // The address space starts anew (exec); and in a fork's child, whose images stay.
 void forget_all();
 void reset_after_fork();
+// True when `pc` lies in a non-cache, non-remapped Mach-O code section safe to rewrite
+// with a PC-relative branch to a PACGA stub.
+bool pacga_patchable(uint64_t pc);
 
 }  // namespace idroid::isa_compat

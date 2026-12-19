@@ -112,6 +112,49 @@ bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
 // copied, and only what the Mach-O header calls instructions is looked at. PACGA and FJCVTZS have no
 // plain form and go on being done in software.
 plain_forms::CodeRanges g_ranges;
+// Remapped code aliases (note_copy): rewriting a shared alias page with a PC-relative
+// PACGA branch would point to the wrong target at the other virtual address.
+struct CopiedRanges {
+  struct Range { uint64_t lo, hi; };
+  static constexpr int kMax = 64;
+  Range ranges[kMax];
+  int count = 0;
+  bool overflow = false;
+
+  bool contains(uint64_t pc) const {
+    if (overflow) return true;
+    for (int i = 0; i < count; ++i)
+      if (pc >= ranges[i].lo && pc < ranges[i].hi) return true;
+    return false;
+  }
+
+  void add(uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return;
+    if (count < kMax) ranges[count++] = {lo, hi};
+    else overflow = true;
+  }
+
+  void forget(uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return;
+    for (int i = 0; i < count;) {
+      Range& r = ranges[i];
+      if (r.lo >= hi || r.hi <= lo) { ++i; continue; }
+      if (r.lo < lo) {
+        if (hi < r.hi) {
+          if (count < kMax) ranges[count++] = {hi, r.hi};
+          else overflow = true;
+        }
+        r.hi = lo;
+        ++i;
+      } else if (hi < r.hi) {
+        r.lo = hi;
+        ++i;
+      } else {
+        r = ranges[--count];
+      }
+    }
+  }
+} g_copied;
 Lock g_ranges_lock;
 
 plain_forms::Lacks lacks() {
@@ -319,24 +362,39 @@ static uint64_t host_frequency() {
 void note_image(uint64_t header, uint64_t len) {
   Hold hold(g_ranges_lock);
   g_ranges.forget(header, header + len);
+  g_copied.forget(header, header + len);
   plain_forms::each_code_section(header, len, [](uint64_t lo, uint64_t hi) { g_ranges.add(lo, hi); });
 }
 
 void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
   Hold hold(g_ranges_lock);
   g_ranges.copy(src, dst, len);
+  g_copied.forget(dst, dst + len);
+  g_copied.add(dst, dst + len);
 }
 
 void forget(uint64_t addr, uint64_t len) {
   Hold hold(g_ranges_lock);
   g_ranges.forget(addr, addr + len);
+  g_copied.forget(addr, addr + len);
 }
 
-void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+bool pacga_patchable(uint64_t pc) {
+  Hold hold(g_ranges_lock);
+  return g_ranges.contains(pc) && !g_copied.contains(pc);
+}
+
+void reset_after_fork() {
+  new (&g_ranges_lock) Lock();  // (the lock may be another thread's, not here)
+  loader::reset_pacga_after_fork();
+}
 
 void forget_all() {
   reset_after_fork();
   g_ranges.count = 0;
+  g_copied.count = 0;
+  g_copied.overflow = false;
+  loader::forget_dyn_pacga_regions();
 }
 
 bool emulate(ucontext_t* uc) {

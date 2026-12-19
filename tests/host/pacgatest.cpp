@@ -261,7 +261,7 @@ static void region_bounds_and_branch() {
   expect(pacga::encode_b(site, first_at, &branch), "encode branch to first stub");
   expect(!pacga::is_stub_branch(site, branch, regions, 2), "unpublished stub rejected");
 
-  // Fill region 0 until exhausted: 640 + 7700 * 68 = 524240, leaving 48 < kStubBytes (72).
+  // Fill region 0 until exhausted: 640 + 8181 * 64 = 524224, leaving 64 < kStubBytes (72).
   int filled = 0;
   uint64_t used = 0;
   while (pacga::region_has_room(regions[0], pacga::kStubBytes, &used)) {
@@ -271,9 +271,23 @@ static void region_bounds_and_branch() {
     regions[0].used.store(used + size, std::memory_order_release);
     ++filled;
   }
-  expect(filled == 7700, "512 KiB region fits 7700 ordinary 68-byte stubs");
+  expect(filled == 8181, "512 KiB region fits 8181 64-byte stubs for pacga x0, x1, x2");
   const uint64_t final_used = regions[0].used.load(std::memory_order_relaxed);
-  expect(final_used == 524240 && regions[0].lo + final_used <= regions[0].hi, "region never overflows");
+  expect(final_used == 524224 && regions[0].lo + final_used <= regions[0].hi, "region never overflows");
+  // Exhaustively verify every (rd, rn, rm) stub fits within kStubBytes (72 B).
+  for (uint32_t rd = 0; rd < 32; ++rd) {
+    for (uint32_t rn = 0; rn < 32; ++rn) {
+      for (uint32_t rm = 0; rm < 32; ++rm) {
+        const size_t sz = pacga::emit_stub(stub, first_at, regions[0].lo + pacga::kRoutineEntry,
+                                           site, pacga_insn(rd, rn, rm));
+        if (sz == 0 || sz > pacga::kStubBytes) {
+          expect(false, "every (rd, rn, rm) stub fits in kStubBytes");
+          goto done_size_check;
+        }
+      }
+    }
+  }
+done_size_check:
   expect(!pacga::region_has_room(regions[0], pacga::kStubBytes), "exhausted region refuses next stub");
   expect(pacga::region_has_room(regions[1], pacga::kStubBytes), "second region still has room");
 

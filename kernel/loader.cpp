@@ -66,10 +66,17 @@ char g_cache_dir[256];
 // (reserve_pacga_regions). Inherited across fork and kept across exec with the cache.
 constexpr int kMaxExecMaps = 192;
 constexpr int kMaxPacgaRegions = 64;
+constexpr int kMaxDynPacgaRegions = 16;
+constexpr uint64_t kDynPacgaRegionBytes = 0x10000;  // 64 KiB (~990 stubs) per dynamic region
 vm::Range g_exec_maps[kMaxExecMaps];
 int g_nexec_maps;
 pacga::Region g_pacga_regions[kMaxPacgaRegions];
 int g_npacga_regions;
+// Per-process dynamic stub regions for non-cache Mach-O binaries (dyld, SpringBoard,
+// backboardd, apps, frameworks, Metal bundles). Not added to g_ro_ranges, so exec unmaps
+// them automatically while fork inherits them alongside the mapped images.
+pacga::Region g_dyn_pacga_regions[kMaxDynPacgaRegions];
+std::atomic<int> g_ndyn_pacga_regions{0};
 vm::Range g_pacga_keep;  // code that checks its own bytes: never rewritten
 uint64_t g_pacga_sites;
 std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
@@ -725,6 +732,7 @@ vm::Range image_text(const char* name) {
 constexpr uint64_t kPacgaRegionBytes = 0x80000;  // 512 KiB: some 7,700 stubs
 void reserve_pacga_regions() {
   g_npacga_regions = 0;
+  g_ndyn_pacga_regions.store(0, std::memory_order_relaxed);
   g_pacga_sites = 0;
   g_pacga_keep = {};
   if (!isa_compat::pacga_stubs()) return;
@@ -899,45 +907,121 @@ void map_shared_cache(const char* guest_dir) {
        g_nro_ranges, g_nwr_maps, g_nwr_files);
 }
 
+namespace {
+
+bool in_exec_maps(uint64_t site) {
+  for (int i = 0; i < g_nexec_maps; ++i)
+    if (site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi) return true;
+  return false;
+}
+
+bool emit_stub_in_region(pacga::Region& r, uint64_t site, uint32_t insn, bool cache_kept) {
+  uint64_t used = 0;
+  if (!pacga::region_has_room(r, pacga::kStubBytes, &used)) return false;
+  uint32_t stub[pacga::kStubBytes / 4], branch;
+  const uint64_t at = r.lo + used;
+  const uint32_t stub_insn = pacga::decode_soft_pacga(insn);
+  const size_t size = pacga::emit_stub(stub, at, r.lo + pacga::kRoutineEntry, site, stub_insn);
+  if (!size || !pacga::region_has_room(r, size) || !pacga::encode_b(site, at, &branch)) return false;
+  // The stub first, then publish `used`, then the site word: a thread that sees
+  // `branch` at `site` also sees the stub in `[r.lo + kRoutineBytes, r.lo + used)`.
+  if (!vm::write_code(at, stub, size, cache_kept)) return true;
+  r.used.store(used + size, std::memory_order_release);
+  if (!vm::write_code(site, &branch, 4, cache_kept)) return true;
+  ++g_pacga_sites;
+  ILOG(kLoad, "pacga: %#llx -> stub %#llx (%llu sites%s)", (unsigned long long)site,
+       (unsigned long long)at, (unsigned long long)g_pacga_sites, cache_kept ? "" : ", dyn");
+  return true;
+}
+
+int alloc_dyn_pacga_region(uint64_t site) {
+  const int idx = g_ndyn_pacga_regions.load(std::memory_order_relaxed);
+  if (idx >= kMaxDynPacgaRegions) return -1;
+  // Stay within ±120 MiB of `site` so every stub in the 64 KiB region reaches both
+  // `site + 4` and its own routine with an A64 ±128 MiB B/BL instruction.
+  constexpr uint64_t kMaxDist = 120ull << 20;
+  constexpr uint64_t kStep = 1ull << 20;
+  const uint64_t anchor = site & ~(kStep - 1);
+  auto try_claim = [&](uint64_t cand) -> bool {
+    if (cand < vm::kGuestLo || cand > vm::guest_hi() - kDynPacgaRegionBytes) return false;
+    // Leave the dedicated heap range untouched for malloc/IOSurface allocations.
+    if (cand < vm::kHeapRangeHi && cand + kDynPacgaRegionBytes > vm::kHeapRangeLo) return false;
+    uint32_t probe = 0;
+    if (!pacga::encode_b(site, cand + pacga::kRoutineBytes, &probe) ||
+        !pacga::encode_b(site, cand + kDynPacgaRegionBytes - 4, &probe))
+      return false;
+    return vm::claim_if_free(cand, kDynPacgaRegionBytes);
+  };
+  uint64_t lo = 0;
+  for (uint64_t d = kStep; d <= kMaxDist; d += kStep) {
+    if (anchor <= UINT64_MAX - d && try_claim(anchor + d)) { lo = anchor + d; break; }
+    if (anchor >= d && try_claim(anchor - d)) { lo = anchor - d; break; }
+  }
+  if (!lo) return -1;
+  void* mem = mmap(reinterpret_cast<void*>(lo), kDynPacgaRegionBytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (mem == MAP_FAILED) {
+    vm::mark(lo, kDynPacgaRegionBytes, false);
+    return -1;
+  }
+  const size_t rused = pacga::emit_routine(static_cast<uint8_t*>(mem), isa_compat::generic_key());
+  __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + rused);
+  if (mprotect(mem, kDynPacgaRegionBytes, PROT_READ | PROT_EXEC) != 0) {
+    vm::release(lo, kDynPacgaRegionBytes);
+    return -1;
+  }
+  pacga::Region& r = g_dyn_pacga_regions[idx];
+  r.lo = lo;
+  r.hi = lo + kDynPacgaRegionBytes;
+  r.used.store(pacga::kRoutineBytes, std::memory_order_release);
+  g_ndyn_pacga_regions.store(idx + 1, std::memory_order_release);
+  ILOG(kLoad, "pacga: dynamic stub region %d at %#llx (near %#llx)", idx,
+       (unsigned long long)lo, (unsigned long long)site);
+  return idx;
+}
+
+}  // namespace
+
 void patch_pacga(uint64_t site, uint32_t insn) {
-  if (!g_npacga_regions || (site >= g_pacga_keep.lo && site < g_pacga_keep.hi)) return;
+  if (site >= g_pacga_keep.lo && site < g_pacga_keep.hi) return;
   // A thread that finds another patching goes on trapping here until a later run.
   if (g_pacga_lock.test_and_set(std::memory_order_acquire)) return;
   struct Unlock {
     ~Unlock() { g_pacga_lock.clear(std::memory_order_release); }
   } unlock;
-  bool code = false;
-  for (int i = 0; i < g_nexec_maps && !code; ++i)
-    code = site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi;
+  const bool in_cache = g_npacga_regions && in_exec_maps(site);
+  if (!in_cache && !isa_compat::pacga_patchable(site)) return;
   // Another thread may have rewritten the site since this one trapped.
-  if (!code || *reinterpret_cast<const uint32_t*>(site) != insn) return;
-  for (int i = 0; i < g_npacga_regions; ++i) {
-    pacga::Region& r = g_pacga_regions[i];
-    uint64_t used = 0;
-    if (!pacga::region_has_room(r, pacga::kStubBytes, &used)) continue;
-    uint32_t stub[pacga::kStubBytes / 4], branch;
-    const uint64_t at = r.lo + used;
-    const uint32_t stub_insn = pacga::decode_soft_pacga(insn);
-    const size_t size = pacga::emit_stub(stub, at, r.lo + pacga::kRoutineEntry, site, stub_insn);
-    if (!size || !pacga::region_has_room(r, size) || !pacga::encode_b(site, at, &branch)) continue;
-    // The stub first, then publish `used`, then the site word: a thread that sees
-    // `branch` at `site` also sees the stub in `[r.lo + kRoutineBytes, r.lo + used)`.
-    if (!vm::write_code(at, stub, size, true)) return;
-    r.used.store(used + size, std::memory_order_release);
-    if (!vm::write_code(site, &branch, 4, true)) return;
-    ++g_pacga_sites;
-    ILOG(kLoad, "pacga: %#llx -> stub %#llx (%llu sites)", (unsigned long long)site,
-         (unsigned long long)at, (unsigned long long)g_pacga_sites);
+  if (*reinterpret_cast<const uint32_t*>(site) != insn) return;
+  if (in_cache) {
+    for (int i = 0; i < g_npacga_regions; ++i)
+      if (emit_stub_in_region(g_pacga_regions[i], site, insn, true)) return;
     return;
   }
+  const int ndyn = g_ndyn_pacga_regions.load(std::memory_order_relaxed);
+  for (int i = 0; i < ndyn; ++i)
+    if (emit_stub_in_region(g_dyn_pacga_regions[i], site, insn, false)) return;
+  const int idx = alloc_dyn_pacga_region(site);
+  if (idx >= 0) emit_stub_in_region(g_dyn_pacga_regions[idx], site, insn, false);
 }
 
 bool is_pacga_branch(uint64_t site, uint32_t insn) {
-  if (!g_npacga_regions || (site >= g_pacga_keep.lo && site < g_pacga_keep.hi)) return false;
-  bool code = false;
-  for (int i = 0; i < g_nexec_maps && !code; ++i)
-    code = site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi;
-  return code && pacga::is_stub_branch(site, insn, g_pacga_regions, g_npacga_regions);
+  if (site >= g_pacga_keep.lo && site < g_pacga_keep.hi) return false;
+  if (g_npacga_regions && in_exec_maps(site))
+    return pacga::is_stub_branch(site, insn, g_pacga_regions, g_npacga_regions);
+  const int ndyn = g_ndyn_pacga_regions.load(std::memory_order_acquire);
+  if (ndyn > 0 && isa_compat::pacga_patchable(site))
+    return pacga::is_stub_branch(site, insn, g_dyn_pacga_regions, ndyn);
+  return false;
+}
+
+void reset_pacga_after_fork() {
+  g_pacga_lock.clear(std::memory_order_relaxed);
+}
+
+void forget_dyn_pacga_regions() {
+  g_pacga_lock.clear(std::memory_order_relaxed);
+  g_ndyn_pacga_regions.store(0, std::memory_order_relaxed);
 }
 
 void reset_and_map_shared_cache(const char* guest_dir) {
