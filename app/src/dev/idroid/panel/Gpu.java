@@ -636,6 +636,7 @@ final class Gpu {
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
+        b.environment().put("IDROID_DISPLAY_DIRECT", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         b.environment().put(ShaderPrecompile.ENV, ShaderPrecompile.dir(dir).getPath());
         return b.start();

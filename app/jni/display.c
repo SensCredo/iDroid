@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,22 +135,53 @@ static int32_t transform_for_quarter_turns(int q) {
   }
 }
 
-// Android ADPF (API 33+ / 35+): resolved dynamically so this library still loads on Android 10+.
+// Android ADPF (API 33+ / 34+ / 36+): resolved dynamically so this library still loads on Android 10+.
 typedef struct APerformanceHintManager APerformanceHintManager;
 typedef struct APerformanceHintSession APerformanceHintSession;
 static APerformanceHintManager* (*g_hint_mgr)(void);
 static APerformanceHintSession* (*g_hint_create)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
 static int (*g_hint_update_target)(APerformanceHintSession*, int64_t);
 static int (*g_hint_report_work)(APerformanceHintSession*, int64_t);
+static int (*g_hint_set_threads)(APerformanceHintSession*, const pid_t*, size_t);
+static int (*g_hint_notify_workload)(APerformanceHintSession*, bool, bool, const char*);
 static APerformanceHintSession* g_hint_session;
 static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
 static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
+static int64_t g_hint_last_report_ns;         // last ADPF frame report timestamp (listener thread)
+static _Atomic int32_t g_listen_tid;
+static _Atomic int32_t g_glass_tid;
+static _Atomic int32_t g_release_tid;
+static _Atomic int g_hint_threads_dirty;
 static _Atomic float g_display_rate;          // live presented display refresh rate in Hz (0: unset)
+
+static void place_display_thread(int32_t tid);
+static void refresh_display_placement(int force);
 
 static int64_t mono_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static size_t collect_display_tids(pid_t out[3]) {
+  size_t n = 0;
+  int32_t tids[3] = {
+      atomic_load_explicit(&g_listen_tid, memory_order_acquire),
+      atomic_load_explicit(&g_glass_tid, memory_order_acquire),
+      atomic_load_explicit(&g_release_tid, memory_order_acquire),
+  };
+  for (int i = 0; i < 3; ++i)
+    if (tids[i] > 0) out[n++] = (pid_t)tids[i];
+  return n;
+}
+
+static void hint_sync_threads_on_listener(void) {
+  if (!g_hint_session || !g_hint_set_threads) return;
+  if (!atomic_exchange_explicit(&g_hint_threads_dirty, 0, memory_order_acq_rel)) return;
+  pid_t tids[3];
+  const size_t n = collect_display_tids(tids);
+  if (n > 0 && g_hint_set_threads(g_hint_session, tids, n) == 0)
+    LOGI("display link: ADPF hint session updated (%zu threads)", n);
 }
 
 static void hint_init_for_tid(int32_t tid) {
@@ -163,6 +195,10 @@ static void hint_init_for_tid(int32_t tid) {
         dlsym(RTLD_DEFAULT, "APerformanceHint_updateTargetWorkDuration");
     g_hint_report_work = (int (*)(APerformanceHintSession*, int64_t))
         dlsym(RTLD_DEFAULT, "APerformanceHint_reportActualWorkDuration");
+    g_hint_set_threads = (int (*)(APerformanceHintSession*, const pid_t*, size_t))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_setThreads");
+    g_hint_notify_workload = (int (*)(APerformanceHintSession*, bool, bool, const char*))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_notifyWorkloadIncrease");
   }
   if (!g_hint_mgr || !g_hint_create || g_hint_session) return;
   APerformanceHintManager* mgr = g_hint_mgr();
@@ -171,10 +207,18 @@ static void hint_init_for_tid(int32_t tid) {
   g_hint_target_ns = target;
   int64_t initial = display_clamp_period_ns(
       target, display_refresh_period_ns(atomic_load_explicit(&g_display_rate, memory_order_relaxed)));
-  g_hint_session = g_hint_create(mgr, &tid, 1, initial);
+  pid_t ptids[3];
+  const size_t n = collect_display_tids(ptids);
+  int32_t tids[3];
+  size_t count = 0;
+  for (size_t i = 0; i < n; ++i) tids[count++] = (int32_t)ptids[i];
+  if (count == 0) tids[count++] = tid;
+  g_hint_session = g_hint_create(mgr, tids, count, initial);
+  if (!g_hint_session && count > 1) g_hint_session = g_hint_create(mgr, &tid, 1, initial);
   if (g_hint_session) {
     g_hint_applied_ns = initial;
-    LOGI("display link: ADPF hint session active (target %lld ns)", (long long)initial);
+    LOGI("display link: ADPF hint session active (target %lld ns, %zu thread%s)",
+         (long long)initial, count, count == 1 ? "" : "s");
   } else {
     // A rate of -1: the power HAL has no hint sessions, for this process or any other.
     int64_t (*rate)(APerformanceHintManager*) = (int64_t (*)(APerformanceHintManager*))
@@ -183,8 +227,6 @@ static void hint_init_for_tid(int32_t tid) {
   }
 }
 
-// This revision uses the Android 13+ work-duration session API and omits the
-// Android 16 workload-increase hint (APerformanceHint_notifyWorkloadIncrease).
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
 // Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
 // iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.
@@ -331,6 +373,12 @@ static void clear_deferred(int slot) {  // g_client_lock held
 
 static void* release_worker(void* unused) {
   (void)unused;
+  pthread_setname_np(pthread_self(), "display-release");
+  setpriority(PRIO_PROCESS, 0, -8);
+  const int32_t tid = (int32_t)syscall(SYS_gettid);
+  atomic_store_explicit(&g_release_tid, tid, memory_order_release);
+  atomic_store_explicit(&g_hint_threads_dirty, 1, memory_order_release);
+  place_display_thread(tid);
   const short failed = POLLERR | POLLHUP | POLLNVAL;
   int peer = -1;
   uint32_t generation = 0;
@@ -593,6 +641,11 @@ static int64_t fence_time(int fd) {
 static void* glass_main(void* arg) {
   (void)arg;
   pthread_setname_np(pthread_self(), "display-glass");
+  setpriority(PRIO_PROCESS, 0, -8);
+  const int32_t tid = (int32_t)syscall(SYS_gettid);
+  atomic_store_explicit(&g_glass_tid, tid, memory_order_release);
+  atomic_store_explicit(&g_hint_threads_dirty, 1, memory_order_release);
+  place_display_thread(tid);
   for (;;) {
     pthread_mutex_lock(&g_glass_lock);
     while (!g_glass_count) pthread_cond_wait(&g_glass_changed, &g_glass_lock);
@@ -1018,6 +1071,7 @@ static void serve(int fd) {
   send_display_refresh();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
+  refresh_display_placement(1);
   // The time sent ahead of a frame ('IDTM'), and the sequence of the frame it is of.
   uint32_t timed_seq = 0;
   int64_t timed_ns = 0;
@@ -1138,13 +1192,23 @@ static void serve(int fd) {
       }
       send_display_refresh_locked();
       pthread_mutex_unlock(&g_client_lock);
+      hint_sync_threads_on_listener();
       if (g_hint_session && want != g_hint_applied_ns && g_hint_update_target &&
           g_hint_update_target(g_hint_session, want) == 0)
         g_hint_applied_ns = want;
       if (g_hint_session && g_hint_report_work) {
-        int64_t dt = mono_ns() - t0;
-        if (dt > 0) g_hint_report_work(g_hint_session, dt);
+        const int64_t now = mono_ns();
+        const int64_t dt = now - t0;
+        const int resume = g_hint_last_report_ns > 0 && now - g_hint_last_report_ns > 250000000LL;
+        g_hint_last_report_ns = now;
+        if (resume && g_hint_notify_workload)
+          g_hint_notify_workload(g_hint_session, true, false, "idroid-display-resume");
+        if (dt > 0) {
+          const int64_t boost = want > 0 ? want * 2 : dt;
+          g_hint_report_work(g_hint_session, resume && boost > dt ? boost : dt);
+        }
       }
+      refresh_display_placement(0);
       if (resized) tell_java(g_on_frame_size);
     } else {
       if (fence >= 0) close(fence);
@@ -1185,70 +1249,225 @@ static void serve(int fd) {
   LOGI("display link: the host is gone");
 }
 
-// Pins the calling thread to the performance clusters (every cpufreq policy faster than
-// the slowest by 10%), when there are at least four of those CPUs; a homogeneous host is
-// left alone. The mask is intersected with the thread's inherited affinity.
-static void pin_to_perf_cores(void) {
-  struct { long khz; cpu_set_t mask; } pols[16];
-  int npol = 0;
-  long min_khz = 0, max_khz = 0;
-  DIR* d = opendir("/sys/devices/system/cpu/cpufreq");
-  if (!d) return;
-  struct dirent* e;
-  while ((e = readdir(d)) != NULL && npol < 16) {
-    if (strncmp(e->d_name, "policy", 6) != 0) continue;
-    char path[256], buf[256];
-    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
-    FILE* f = fopen(path, "r");
-    if (!f) continue;
-    long khz = 0;
-    if (fscanf(f, "%ld", &khz) != 1) khz = 0;
-    fclose(f);
-    if (khz <= 0) continue;
-    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
-    f = fopen(path, "r");
-    if (!f) continue;
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-    pols[npol].khz = khz;
-    CPU_ZERO(&pols[npol].mask);
-    const char* p = buf;
-    while (*p) {
-      while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-      if (!*p) break;
-      char* end = NULL;
-      long a = strtol(p, &end, 10);
-      if (end == p) break;
-      p = end;
-      long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
-      if (end > p) p = end;
-      for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) CPU_SET((int)c, &pols[npol].mask);
+// CPU topology and P-core pinning for display link threads (display-listen, display-glass,
+// display-release). Mirrors gpu/host/gpu_perf.hpp: prefers uniform cpuinfo_max_freq with a
+// uniform scaling_max_freq fallback, retains observed hardware policies across prime-core
+// hotplug (preventing 1+3+4 chips like Dimensity 9500 from dropping below the 4-P-core floor
+// when core 7 is offline), enforces a 3-live-P-core floor against cpuset/online masks, and
+// repairs or relaxes affinity on reconnect and periodic checks.
+struct DisplayCpuPolicy {
+  long khz;
+  cpu_set_t mask;
+};
+
+static pthread_mutex_t g_perf_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct DisplayCpuPolicy g_hw_pols[16];
+static int g_nhw_pols;
+static cpu_set_t g_live_p_mask;
+static int g_has_live_p;
+static int g_was_pinned;
+static int64_t g_last_perf_check_ns;
+static _Atomic int g_perf_recheck;
+
+static int parse_cpulist_mask(const char* text, cpu_set_t* out) {
+  CPU_ZERO(out);
+  const char* p = text;
+  while (*p) {
+    while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (!*p) break;
+    char* end = NULL;
+    long a = strtol(p, &end, 10);
+    if (end == p) break;
+    p = end;
+    long b = a;
+    if (*p == '-') {
+      b = strtol(p + 1, &end, 10);
+      if (end > p + 1) p = end;
     }
-    if (CPU_COUNT(&pols[npol].mask) == 0) continue;
-    if (min_khz == 0 || khz < min_khz) min_khz = khz;
-    if (khz > max_khz) max_khz = khz;
-    ++npol;
+    for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) CPU_SET((int)c, out);
   }
-  closedir(d);
-  if (npol < 2 || max_khz <= min_khz + min_khz / 10) return;
-  cpu_set_t want;
-  CPU_ZERO(&want);
-  for (int i = 0; i < npol; ++i)
-    if (pols[i].khz > min_khz + min_khz / 20) CPU_OR(&want, &want, &pols[i].mask);
-  if (CPU_COUNT(&want) < 4) return;
-  cpu_set_t cur, eff;
-  if (sched_getaffinity(0, sizeof cur, &cur) != 0) return;
-  CPU_AND(&eff, &want, &cur);
-  if (CPU_COUNT(&eff) > 0) sched_setaffinity(0, sizeof eff, &eff);
+  return CPU_COUNT(out);
+}
+
+static long read_sysfs_long(const char* path) {
+  FILE* f = fopen(path, "r");
+  if (!f) return 0;
+  long v = 0;
+  if (fscanf(f, "%ld", &v) != 1) v = 0;
+  fclose(f);
+  return v > 0 ? v : 0;
+}
+
+static int read_sysfs_cpulist(const char* path, cpu_set_t* out) {
+  FILE* f = fopen(path, "r");
+  if (!f) {
+    CPU_ZERO(out);
+    return 0;
+  }
+  char buf[256];
+  size_t n = fread(buf, 1, sizeof buf - 1, f);
+  fclose(f);
+  buf[n] = '\0';
+  return parse_cpulist_mask(buf, out);
+}
+
+static int read_allowed_cpus(cpu_set_t* out) {
+  cpu_set_t cpuset, online;
+  CPU_ZERO(&cpuset);
+  int has_cpuset = 0;
+  FILE* f = fopen("/proc/self/status", "r");
+  if (f) {
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+      if (strncmp(line, "Cpus_allowed_list:", 18) == 0) {
+        has_cpuset = parse_cpulist_mask(line + 18, &cpuset) > 0;
+        break;
+      }
+    }
+    fclose(f);
+  }
+  int has_online = read_sysfs_cpulist("/sys/devices/system/cpu/online", &online) > 0;
+  if (has_cpuset && has_online) {
+    CPU_AND(out, &cpuset, &online);
+    return CPU_COUNT(out);
+  }
+  if (has_cpuset) {
+    *out = cpuset;
+    return CPU_COUNT(out);
+  }
+  if (has_online) {
+    *out = online;
+    return CPU_COUNT(out);
+  }
+  if (sched_getaffinity(getpid(), sizeof *out, out) == 0) return CPU_COUNT(out);
+  CPU_ZERO(out);
+  return 0;
+}
+
+static void apply_mask_if_changed(int32_t tid, const cpu_set_t* want) {
+  if (tid <= 0 || CPU_COUNT(want) == 0) return;
+  cpu_set_t cur;
+  if (sched_getaffinity((pid_t)tid, sizeof cur, &cur) == 0 && CPU_EQUAL(&cur, want)) return;
+  sched_setaffinity((pid_t)tid, sizeof *want, want);
+}
+
+static void refresh_display_placement(int force) {
+  const int recheck = atomic_exchange_explicit(&g_perf_recheck, 0, memory_order_acq_rel);
+  const int64_t now = mono_ns();
+  pthread_mutex_lock(&g_perf_lock);
+  if (!force && !recheck && g_last_perf_check_ns > 0 && now - g_last_perf_check_ns < 2000000000LL) {
+    pthread_mutex_unlock(&g_perf_lock);
+    return;
+  }
+  g_last_perf_check_ns = now;
+
+  // Read live cpufreq policies without mixing cpuinfo_max_freq and scaling_max_freq.
+  struct {
+    long ci_khz, sc_khz;
+    cpu_set_t mask;
+  } raw[16];
+  int nraw = 0;
+  int all_ci = 1, all_sc = 1;
+  DIR* d = opendir("/sys/devices/system/cpu/cpufreq");
+  if (d) {
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL && nraw < 16) {
+      if (strncmp(e->d_name, "policy", 6) != 0) continue;
+      char path[256];
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/related_cpus", e->d_name);
+      if (read_sysfs_cpulist(path, &raw[nraw].mask) == 0) {
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/affected_cpus", e->d_name);
+        if (read_sysfs_cpulist(path, &raw[nraw].mask) == 0) continue;
+      }
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
+      raw[nraw].ci_khz = read_sysfs_long(path);
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/scaling_max_freq", e->d_name);
+      raw[nraw].sc_khz = read_sysfs_long(path);
+      if (raw[nraw].ci_khz <= 0 && raw[nraw].sc_khz <= 0) continue;
+      if (raw[nraw].ci_khz <= 0) all_ci = 0;
+      if (raw[nraw].sc_khz <= 0) all_sc = 0;
+      ++nraw;
+    }
+    closedir(d);
+  }
+
+  // Merge newly observed policies into the retained hardware topology table.
+  if (nraw > 0 && (all_ci || all_sc)) {
+    for (int i = 0; i < nraw; ++i) {
+      const long khz = all_ci ? raw[i].ci_khz : raw[i].sc_khz;
+      int found = 0;
+      for (int j = 0; j < g_nhw_pols; ++j) {
+        if (CPU_EQUAL(&g_hw_pols[j].mask, &raw[i].mask)) {
+          if (khz > g_hw_pols[j].khz) g_hw_pols[j].khz = khz;
+          found = 1;
+          break;
+        }
+      }
+      if (!found && g_nhw_pols < 16) {
+        g_hw_pols[g_nhw_pols].khz = khz;
+        g_hw_pols[g_nhw_pols].mask = raw[i].mask;
+        ++g_nhw_pols;
+      }
+    }
+  }
+
+  cpu_set_t allowed;
+  const int nallowed = read_allowed_cpus(&allowed);
+  g_has_live_p = 0;
+  CPU_ZERO(&g_live_p_mask);
+
+  if (g_nhw_pols >= 2 && nallowed > 0) {
+    long min_khz = 0, max_khz = 0;
+    for (int i = 0; i < g_nhw_pols; ++i) {
+      if (min_khz == 0 || g_hw_pols[i].khz < min_khz) min_khz = g_hw_pols[i].khz;
+      if (g_hw_pols[i].khz > max_khz) max_khz = g_hw_pols[i].khz;
+    }
+    if (max_khz > min_khz + min_khz / 10) {
+      cpu_set_t hw_p;
+      CPU_ZERO(&hw_p);
+      for (int i = 0; i < g_nhw_pols; ++i)
+        if (g_hw_pols[i].khz > min_khz + min_khz / 20) CPU_OR(&hw_p, &hw_p, &g_hw_pols[i].mask);
+      if (CPU_COUNT(&hw_p) >= 4) {
+        cpu_set_t live_p;
+        CPU_AND(&live_p, &hw_p, &allowed);
+        if (CPU_COUNT(&live_p) >= 3) {
+          g_live_p_mask = live_p;
+          g_has_live_p = 1;
+        }
+      }
+    }
+  }
+
+  const int32_t tids[3] = {
+      atomic_load_explicit(&g_listen_tid, memory_order_acquire),
+      atomic_load_explicit(&g_glass_tid, memory_order_acquire),
+      atomic_load_explicit(&g_release_tid, memory_order_acquire),
+  };
+  if (g_has_live_p) {
+    for (int i = 0; i < 3; ++i) apply_mask_if_changed(tids[i], &g_live_p_mask);
+    g_was_pinned = 1;
+  } else if (g_was_pinned && nallowed > 0) {
+    for (int i = 0; i < 3; ++i) apply_mask_if_changed(tids[i], &allowed);
+    g_was_pinned = 0;
+  }
+  pthread_mutex_unlock(&g_perf_lock);
+}
+
+static void place_display_thread(int32_t tid) {
+  pthread_mutex_lock(&g_perf_lock);
+  if (g_has_live_p) apply_mask_if_changed(tid, &g_live_p_mask);
+  pthread_mutex_unlock(&g_perf_lock);
 }
 
 static void* listen_main(void* arg) {
   (void)arg;
+  pthread_setname_np(pthread_self(), "display-listen");
   setpriority(PRIO_PROCESS, 0, -8);
-  pin_to_perf_cores();
+  const int32_t tid = (int32_t)syscall(SYS_gettid);
+  atomic_store_explicit(&g_listen_tid, tid, memory_order_release);
+  refresh_display_placement(1);
   pthread_mutex_lock(&g_lock);
-  hint_init_for_tid((int32_t)syscall(SYS_gettid));
+  hint_init_for_tid(tid);
   pthread_mutex_unlock(&g_lock);
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
@@ -1396,6 +1615,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   }
   g_timeline.count = 0;
   g_has_surface = (surface != NULL);
+  if (surface != NULL) atomic_store_explicit(&g_perf_recheck, 1, memory_order_release);
   pace(0, 0, 0);
   send_showing();
   if (!g_started) {
