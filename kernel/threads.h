@@ -45,18 +45,19 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a);
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a);
 trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a);
 
-// In a new process (fork) or after exec: forget the workqueue and workers of
-// the old image (their host threads are gone).
+// In a fork child the parent's workqueue and lock owners are gone.
 void reset_after_fork();
 // exec: other guest threads of the process end.
 void kill_others();
+// The replacement image has provided its worker entry points.
+void registered();
 
 // iOS QoS and real-time policy mapped to host niceness (--no-qos-nice: off): RT/compositor -6,
 // user-interactive -4, user-initiated -2, default 0, utility +2, background/maintenance/+BG +6.
 // Host display, touch, and audio threads stay strictly ahead at -8.
 extern bool g_qos_nice;
 void qos_nice_init();
-void qos_nice_reset_self();
+void qos_nice_reset_self(uint32_t initial_qos = 0);
 void qos_nice_apply(uint32_t qos);
 void qos_nice_background(bool background);
 void qos_nice_set_self(qos_nice::SetSelfAction act);

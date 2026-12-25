@@ -56,6 +56,7 @@ bool mac() { return g_mac; }
 namespace memobj {
 bool prepare_write(uint64_t, uint64_t) { return false; }
 void forget_region(uint64_t, uint64_t) {}
+void note_fresh(uint64_t, uint64_t) {}
 void on_unmap(uint64_t, uint64_t) {}
 void on_protect(uint64_t, uint64_t, int) {}
 void reset_local() {}
@@ -417,6 +418,10 @@ int main() {
     bool mac_ok = false;
     pid_t mac_pid = fork();
     if (mac_pid == 0) {
+      // vm::deallocate keeps PROT_NONE reservations. Drop the two inherited
+      // iOS test mappings before reserving a fresh macOS guest range.
+      for (uint64_t addr : {heap_addr, hinted})
+        if (addr && munmap(reinterpret_cast<void*>(addr), 0x970000)) _exit(1);
       identity::g_mac = true;
       vm::reserve_all();
       bool ok = vm::guest_hi() == vm::kGuestHiMac;

@@ -13,6 +13,11 @@ public class GpuDriverTest {
             throw new AssertionError(a.name() + " / small=" + a.small + " / " + a.probe);
     }
 
+    private static void checkCachedDriver(String expected, String... lines) {
+        String actual = Gpu.cachedDriver(Arrays.asList(lines), "install fingerprint AUTO");
+        if (!expected.equals(actual)) throw new AssertionError(actual);
+    }
+
     private static void checkAttempts() {
         List<Gpu.Driver> system = Arrays.asList(Gpu.Driver.SYSTEM);
         List<Gpu.Driver> bundled = Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK);
@@ -259,6 +264,134 @@ public class GpuDriverTest {
         if (Gpu.includePanvk(false, true, Gpu.DriverMode.AUTO)) throw new AssertionError("unpackaged PanVK");
     }
 
+    private static void checkDriverModeStamp(File home, File driver, File log) throws Exception {
+        String base = "1700000000000 build/fingerprint";
+        java.util.Set<String> stamps = new java.util.HashSet<>();
+        for (Gpu.DriverMode mode : Gpu.DriverMode.values()) {
+            if (!stamps.add(Gpu.driverStamp(base, mode)))
+                throw new AssertionError("duplicate driver stamp for " + mode);
+        }
+
+        String autoStamp = Gpu.driverStamp(base, Gpu.DriverMode.AUTO);
+        String panvkStamp = Gpu.driverStamp(base, Gpu.DriverMode.PANVK);
+        String turnipStamp = Gpu.driverStamp(base, Gpu.DriverMode.TURNIP);
+        String systemStamp = Gpu.driverStamp(base, Gpu.DriverMode.SYSTEM);
+
+        // Switching Auto -> PanVK -> Auto on Mali-G78 must not leave Auto stuck on PanVK.
+        List<Gpu.Driver> mali = Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.PANVK);
+        Gpu.Attempt panvkSmall = new Gpu.Attempt(Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        List<String> panvkSaved = Arrays.asList(Gpu.formatRecord(panvkSmall, panvkStamp, true).trim().split("\n"));
+
+        // Staying in explicit PanVK still promotes its remembered small-floor attempt.
+        List<Gpu.Attempt> stillPanvk = Gpu.attempts(Device.PHONE,
+                Gpu.orderDrivers(mali, Gpu.DriverMode.PANVK, false, panvkSaved, panvkStamp),
+                true, false);
+        Gpu.promoteRemembered(stillPanvk, panvkSaved, panvkStamp);
+        checkAttempt(stillPanvk.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+
+        // Returning to Auto ignores the PanVK-mode record and restores the system-first order
+        // with the phone adapter ahead of PanVK's small floor.
+        List<Gpu.Driver> backToAutoDrivers = Gpu.orderDrivers(mali, Gpu.DriverMode.AUTO, false, panvkSaved, autoStamp);
+        if (!backToAutoDrivers.equals(Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.PANVK)))
+            throw new AssertionError("Auto stayed on explicit PanVK: " + backToAutoDrivers);
+        List<Gpu.Attempt> backToAuto = Gpu.attempts(Device.PHONE, backToAutoDrivers, true, false);
+        Gpu.promoteRemembered(backToAuto, panvkSaved, autoStamp);
+        checkAttempt(backToAuto.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        checkAttempt(backToAuto.get(3), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(backToAuto.get(4), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+
+        // A PanVK fallback discovered under Auto is still remembered on the next Auto boot.
+        List<String> autoPanvkSaved = Arrays.asList(Gpu.formatRecord(panvkSmall, autoStamp, true).trim().split("\n"));
+        List<Gpu.Attempt> autoPanvk = Gpu.attempts(Device.PHONE,
+                Gpu.orderDrivers(mali, Gpu.DriverMode.AUTO, false, autoPanvkSaved, autoStamp),
+                true, false);
+        Gpu.promoteRemembered(autoPanvk, autoPanvkSaved, autoStamp);
+        checkAttempt(autoPanvk.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+
+        // Pre-fix records stamped without a driver mode do not match Auto after an upgrade.
+        List<String> legacyPanvk = Arrays.asList("panvk", base, "small");
+        if (!Gpu.orderDrivers(mali, Gpu.DriverMode.AUTO, false, legacyPanvk, autoStamp)
+                .equals(Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.PANVK)))
+            throw new AssertionError("legacy unstamped-mode PanVK record matched Auto");
+
+        // Switching Auto -> Turnip -> Auto must not leave Auto stuck on Turnip.
+        List<Gpu.Driver> adreno = Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP);
+        Files.write(driver.toPath(), Arrays.asList("turnip", turnipStamp));
+        boolean preferAfterTurnip = Gpu.preferTurnip(home, autoStamp, Device.PHONE, false);
+        if (preferAfterTurnip) throw new AssertionError("explicit Turnip stuck in preferTurnip");
+        if (!Gpu.orderDrivers(adreno, Gpu.DriverMode.AUTO, preferAfterTurnip,
+                Arrays.asList("turnip", turnipStamp), autoStamp)
+                .equals(Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP)))
+            throw new AssertionError("Auto stayed on explicit Turnip");
+
+        // Switching Auto -> System -> Auto on a Turnip-preferred SoC restores the SoC preference,
+        // while a system fallback recorded under Auto still sticks in Auto.
+        Files.write(driver.toPath(), Arrays.asList("system", systemStamp));
+        if (!Gpu.preferTurnip(home, autoStamp, Device.PHONE, true))
+            throw new AssertionError("explicit System suppressed SoC Turnip preference after returning to Auto");
+        Files.write(driver.toPath(), Arrays.asList("system", autoStamp));
+        if (Gpu.preferTurnip(home, autoStamp, Device.PHONE, true))
+            throw new AssertionError("Auto system fallback did not suppress SoC Turnip preference");
+
+        // On Mac, rt-device-lost falls back to Turnip under Auto, while a System-mode record
+        // does not carry across into a fresh Auto boot.
+        Files.write(log.toPath(), Arrays.asList("reims-vgpu: device lost (rt-device-lost)"));
+        if (!Gpu.preferTurnip(home, autoStamp, Device.MAC, false))
+            throw new AssertionError("Mac rt-device-lost did not prefer Turnip under Auto");
+        Files.write(driver.toPath(), Arrays.asList("system", systemStamp));
+        if (Gpu.preferTurnip(home, autoStamp, Device.MAC, false))
+            throw new AssertionError("Mac System-mode record carried into Auto");
+
+        // Passing a snapshotted record into preferTurnip() must not re-read gpu-driver from disk.
+        List<String> snapshottedTurnip = Arrays.asList("turnip", autoStamp);
+        List<String> snapshottedSystem = Arrays.asList("system", autoStamp);
+        Files.write(driver.toPath(), Arrays.asList("panvk", panvkStamp));
+        if (!Gpu.preferTurnip(home, snapshottedTurnip, autoStamp, Device.PHONE, false))
+            throw new AssertionError("snapshotted Turnip record ignored in preferTurnip");
+        if (!Gpu.preferTurnip(home, snapshottedSystem, autoStamp, Device.MAC, false))
+            throw new AssertionError("snapshotted Mac system record ignored in preferTurnip");
+        Files.deleteIfExists(log.toPath());
+        Files.deleteIfExists(driver.toPath());
+    }
+
+    private static void checkDriverCache(File home) throws Exception {
+        File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
+        File rt = new File(cache, "reims-vgpu-rt"), mesa = new File(cache, "mesa");
+        File records = ShaderPrecompile.dir(home), force = new File(records, "force");
+        String name = String.format("pipelines-%064x", 1);
+        String old = "v2|old.apk|1:2|3:4|5:6|system", now = "v2|new.apk|7:8|9:0|5:6|system";
+        String key = java.util.Base64.getEncoder().encodeToString(new byte[32]);
+        File blob = new File(rt, name);
+        Files.createDirectories(new File(rt, "g1").toPath());
+        Files.createDirectories(mesa.toPath());
+        Files.write(blob.toPath(), new byte[] { 42 });
+        Files.createFile(new File(rt, name + ".tmp").toPath());
+        Files.createFile(new File(rt, "g1/" + name).toPath());
+        Files.createFile(new File(mesa, name).toPath());
+        Files.createDirectory(new File(rt, name.replace('1', '2')).toPath());
+        if (File.separatorChar == '/')
+            Files.createSymbolicLink(new File(rt, name.replace('1', '3')).toPath(), blob.toPath());
+        Gpu.updateCaches(home, marker, Arrays.asList(old, key), now, "changed");
+        if (!Arrays.equals(Files.readAllBytes(blob.toPath()), new byte[] { 42 })
+                || rt.list().length != 1 || mesa.exists() || !force.isFile())
+            throw new AssertionError("only regular top-level driver blobs survive a GPU update");
+        for (List<String> previous : Arrays.asList(Arrays.asList(old + "-ota", key),
+                Arrays.asList("v1|old.apk|1:2|3:4|5:6|system", key), Arrays.asList("broken", key),
+                Arrays.asList(old, "truncated"))) {
+            Files.createDirectories(rt.toPath());
+            Files.write(blob.toPath(), new byte[] { 42 });
+            Gpu.updateCaches(home, marker, previous, now, "changed");
+            if (rt.exists()) throw new AssertionError("driver blob survived a full reset");
+        }
+        Files.createDirectories(rt.toPath());
+        Files.createFile(blob.toPath());
+        Gpu.updateCaches(home, marker, Arrays.asList(old, key), now, null);
+        if (rt.exists()) throw new AssertionError("driver blob survived an unknown GPU key");
+        Files.delete(force.toPath());
+        Files.delete(records.toPath());
+        Files.delete(cache.toPath());
+    }
+
     private static void checkCacheReset(File home) throws Exception {
         File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
         File records = ShaderPrecompile.dir(home), force = new File(records, "force");
@@ -333,9 +466,52 @@ public class GpuDriverTest {
             throw new AssertionError("vibrancy clamp for " + device + "/" + attempt.probe);
     }
 
+    private static void checkHostIsolation(File log) throws Exception {
+        java.util.Set<String> sockets = new java.util.HashSet<>();
+        for (boolean probe : new boolean[]{false, true, false, true}) {
+            String socket = Gpu.newSocket(probe);
+            if (!socket.startsWith("@") || socket.getBytes("UTF-8").length >= 108
+                    || !sockets.add(socket) || socket.equals("@dev.idroid.panel.gpu")
+                    || socket.equals("@dev.idroid.panel.gpu-probe"))
+                throw new AssertionError("host socket " + socket);
+        }
+        Files.write(log.toPath(), Arrays.asList("the device is below the runtime's floor: it lacks VK_KHR_swapchain"));
+        if (!Gpu.missingCapabilities(log, 0)) throw new AssertionError("explicit capability refusal");
+        long from = log.length();
+        Files.write(log.toPath(), Arrays.asList("gpu-host: cannot listen on @dev.idroid.panel.gpu: Address already in use"),
+                java.nio.file.StandardOpenOption.APPEND);
+        if (Gpu.missingCapabilities(log, from)) throw new AssertionError("stale refusal after socket error");
+        Files.delete(log.toPath());
+        if (Gpu.missingCapabilities(log, 0)) throw new AssertionError("missing log");
+    }
+
+    private static void checkProbeMessages() {
+        for (Device device : Device.values()) {
+            if (Gpu.Probe.YES.message(device, false) != R.string.gpu_ok
+                    || Gpu.Probe.APPS.message(device, false) == R.string.gpu_unsupported
+                    || Gpu.Probe.EXPERIMENTAL.message(device, false) == R.string.gpu_unsupported)
+                throw new AssertionError("successful probe marked unsupported on " + device);
+            if (Gpu.Probe.FAILED.message(device, false) != R.string.gpu_check_failed
+                    || Gpu.Probe.NO_HOST.message(device, false) != R.string.gpu_required_build
+                    || Gpu.Probe.REFUSED.message(device, false) != R.string.gpu_unsupported
+                    || Gpu.Probe.REFUSED.message(device, true) != R.string.gpu_refused)
+                throw new AssertionError("inconclusive check, missing host or refusal on " + device);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         checkDriverPolicy();
+        checkProbeMessages();
         checkAttempts();
+        checkCachedDriver("none");
+        checkCachedDriver("system/small (stamp matches)", "system", "install fingerprint AUTO", "small");
+        checkCachedDriver("system/small (stale)", "system", "install fingerprint PANVK", "small");
+        checkCachedDriver("turnip/adapt (stale)", "turnip", "other fingerprint AUTO", "adapt");
+        checkCachedDriver("panvk (stamp matches)", "panvk", "install fingerprint AUTO");
+        checkCachedDriver("invalid", "turnip");
+        checkCachedDriver("invalid", "unknown", "private");
+        checkCachedDriver("invalid", "system", "private", "unexpected");
+        checkCachedDriver("invalid", "panvk", "private", "adapt", "extra");
         checkDriverOrder();
         checkRenderBoxGpu();
         Gpu.Attempt system = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
@@ -346,7 +522,7 @@ public class GpuDriverTest {
         checkVibrancy(Device.WATCH, system, false);
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
-                || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()
+                || !Gpu.Probe.REFUSED.cpuRendering() || !Gpu.Probe.FAILED.cpuRendering() || Gpu.Probe.YES.cpuRendering()
                 || Gpu.Probe.EXPERIMENTAL.cpuRendering()
                 || Gpu.Probe.APPS.cpuRendering()) throw new AssertionError("CPU performance notice");
         File home = Files.createTempDirectory("gpu-driver").toFile();
@@ -354,22 +530,26 @@ public class GpuDriverTest {
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
             checkCacheReset(home);
+            checkDriverCache(home);
             checkAdapterCompositor(home, log);
+            checkHostIsolation(log);
+            checkDriverModeStamp(home, driver, log);
+            String socket = Gpu.newSocket(false);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
-                    "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
+                    "--gpu", socket, "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));
-            if (!Gpu.serviceOptions(home, true, true).equals(expected)) throw new AssertionError("no ISP");
-            List<String> noCapture = Arrays.asList("--gpu", "@dev.idroid.panel.gpu",
+            if (!Gpu.serviceOptions(home, socket, true, true).equals(expected)) throw new AssertionError("no ISP");
+            List<String> noCapture = Arrays.asList("--gpu", socket,
                     "--gpu-not", "cameracaptured");
-            if (!Gpu.serviceOptions(home, false, true).equals(noCapture)) throw new AssertionError("no ISP, full");
+            if (!Gpu.serviceOptions(home, socket, false, true).equals(noCapture)) throw new AssertionError("no ISP, full");
             Files.createDirectories(isp.getParentFile().toPath());
             Files.createFile(isp.toPath());
-            if (!Gpu.serviceOptions(home, true, false).equals(expected)) throw new AssertionError("off, restricted");
-            if (!Gpu.serviceOptions(home, false, false).equals(noCapture)) throw new AssertionError("off, full");
-            if (!Gpu.serviceOptions(home, false, true).equals(Arrays.asList("--gpu", "@dev.idroid.panel.gpu")))
+            if (!Gpu.serviceOptions(home, socket, true, false).equals(expected)) throw new AssertionError("off, restricted");
+            if (!Gpu.serviceOptions(home, socket, false, false).equals(noCapture)) throw new AssertionError("off, full");
+            if (!Gpu.serviceOptions(home, socket, false, true).equals(Arrays.asList("--gpu", socket)))
                 throw new AssertionError("on again, full");
             expected.addAll(Arrays.asList("--gpu-only", "cameracaptured"));
-            if (!Gpu.serviceOptions(home, true, true).equals(expected)) throw new AssertionError("ISP preview");
+            if (!Gpu.serviceOptions(home, socket, true, true).equals(expected)) throw new AssertionError("ISP preview");
             if (!Gpu.preferTurnip(null, "current", Device.PHONE, true)) throw new AssertionError("unstamped null home");
             if (!Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("unstamped soc");
             Files.write(driver.toPath(), Arrays.asList("system", "old"));

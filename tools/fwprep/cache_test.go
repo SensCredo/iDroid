@@ -134,16 +134,96 @@ func words(b []byte, offs ...uint64) []uint32 {
 	return out
 }
 
+func TestTSDIndex(t *testing.T) {
+	const uuid = "0123456789abcdef"
+	const pc = 0x180001000
+	for _, tc := range []struct {
+		name string
+		lib  string
+		want int
+	}{
+		{"reads", "/usr/lib/libexample.dylib", 2},
+		{"ordinary moves", "/usr/lib/libobjc.A.dylib", 0},
+		{"self-checked", "/usr/lib/system/libcorecrypto.dylib", 0},
+		{"non-executable", "/usr/lib/libexample.dylib", 0},
+		{"short segment", "/usr/lib/libexample.dylib", 0},
+		{"overflow", "/usr/lib/libexample.dylib", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, m := pauthImage(tc.lib)
+			copy(b, "dyld_v1  arm64e")
+			copy(b[0x58:], uuid)
+			le.PutUint32(b[0x10:], 0x200)
+			le.PutUint32(b[0x14:], 1)
+			le.PutUint64(b[0x200:], m.addr)
+			le.PutUint64(b[0x208:], m.size)
+			le.PutUint64(b[0x210:], m.foff)
+			le.PutUint32(b[0x21c:], m.initp)
+			seg := b[m.foff+32:]
+			le.PutUint64(seg[24:], m.addr)
+			le.PutUint64(seg[32:], m.size)
+			le.PutUint32(seg[60:], m.initp)
+			le.PutUint64(seg[72+40:], 16)
+			le.PutUint32(seg[152+64:], sectInstrSome) // mixed code and data
+			le.PutUint32(b[m.foff+0x2000:], mrsTpidrro|9)
+			op := uint32(mrsTpidrro)
+			switch tc.name {
+			case "ordinary moves":
+				op = movFromX18
+			case "non-executable":
+				le.PutUint32(seg[60:], 1)
+			case "short segment":
+				le.PutUint64(seg[32:], 0x1004)
+			case "overflow":
+				le.PutUint64(seg[72+40:], ^uint64(0))
+			}
+			off := m.foff + 0x1000
+			for i, w := range []uint32{op | 8, movFromX18 | 8, op | 18, op | 31} {
+				le.PutUint32(b[off+uint64(4*i):], w)
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "dyld_shared_cache_arm64e.01")
+			if err := os.WriteFile(path, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := prepareCacheFile(path, Options{}, false); err != nil {
+				t.Fatal(err)
+			}
+			idx, err := os.ReadFile(filepath.Join(dir, "idroid-tsd-180000000"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(idx) != 32+tc.want*8 || string(idx[:4]) != "TSD1" || int(le.Uint32(idx[4:])) != tc.want ||
+				string(idx[8:24]) != uuid || le.Uint64(idx[24:]) != m.addr {
+				t.Fatalf("unexpected TSD index %x", idx)
+			}
+			if tc.want > 0 {
+				if le.Uint64(idx[32:]) != pc<<5|8 || le.Uint64(idx[40:]) != (pc+8)<<5|18 {
+					t.Fatalf("wrong TSD sites %x", idx[32:])
+				}
+				got, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				moves := words(got, off, off+4, off+8)
+				if !slices.Equal(moves, []uint32{movFromX18 | 8, movFromX18 | 8, movFromX18 | 18}) {
+					t.Fatalf("unexpected prepared moves %#x", moves)
+				}
+			}
+		})
+	}
+}
+
 func TestRewritePauthSections(t *testing.T) {
 	b, m := pauthImage("/usr/lib/libobjc.A.dylib")
-	if n := rewriteCode(b, m, Options{}); n != 2 {
+	if n := rewriteCode(b, m, Options{}, nil); n != 2 {
 		t.Fatalf("rewrote %d, want 2", n)
 	}
 	got := words(b, m.foff+0x1000, m.foff+0x1004, m.foff+0x2000)
 	if want := []uint32{insnRet, insnNop, 0xDAC101A9}; !slices.Equal(got, want) {
 		t.Errorf("got %#08x, want %#08x", got, want)
 	}
-	if n := rewriteCode(b, m, Options{}); n != 0 {
+	if n := rewriteCode(b, m, Options{}, nil); n != 0 {
 		t.Errorf("second pass rewrote %d", n)
 	}
 }
@@ -178,11 +258,11 @@ func TestRewriteStubs(t *testing.T) {
 	}
 	stubs := slices.Clone(want)
 	want[3] = stubBranch
-	check(rewriteCode(b, m, Options{}), 0) // a host with PAuth: as it is
-	check(rewriteCode(b, m, Options{Ldar: true}), 0)
+	check(rewriteCode(b, m, Options{}, nil), 0) // a host with PAuth: as it is
+	check(rewriteCode(b, m, Options{Ldar: true}, nil), 0)
 	want = stubs
-	check(rewriteCode(b, m, Options{NoPauth: true}), 1)
-	check(rewriteCode(b, m, Options{NoPauth: true}), 0)
+	check(rewriteCode(b, m, Options{NoPauth: true}, nil), 1)
+	check(rewriteCode(b, m, Options{NoPauth: true}, nil), 0)
 }
 
 // XPACI becomes a NOP only with Options.NoPauth; XPACLRI is a hint and stays.
@@ -191,7 +271,7 @@ func TestRewriteCodeXpaci(t *testing.T) {
 		b, m := pauthImage("/usr/lib/libobjc.A.dylib")
 		binary.LittleEndian.PutUint32(b[m.foff+0x1000:], 0xDAC143F1) // xpaci x17
 		binary.LittleEndian.PutUint32(b[m.foff+0x1004:], 0xD50320FF) // xpaclri
-		rewriteCode(b, m, o)
+		rewriteCode(b, m, o, nil)
 		want := []uint32{0xDAC143F1, 0xD50320FF}
 		if o.NoPauth {
 			want[0] = insnNop
@@ -226,8 +306,8 @@ func TestRewriteMethodLookup(t *testing.T) {
 		for i, w := range code {
 			binary.LittleEndian.PutUint32(b[m.foff+0x1000+uint64(i)*4:], w)
 		}
-		n := rewriteCode(b, m, o)
-		if again := rewriteCode(b, m, o); again != 0 {
+		n := rewriteCode(b, m, o, nil)
+		if again := rewriteCode(b, m, o, nil); again != 0 {
 			t.Errorf("second pass rewrote %d", again)
 		}
 		var got []uint32
@@ -264,7 +344,7 @@ func TestRewriteStubsNotInImages(t *testing.T) {
 	b, m := pauthImage("/usr/lib/libobjc.A.dylib")
 	binary.LittleEndian.PutUint32(b[m.foff+0x2000:], stubLoad)
 	binary.LittleEndian.PutUint32(b[m.foff+0x2004:], stubBranch)
-	if n := rewriteCode(b, m, Options{NoPauth: true}); n != 2 {
+	if n := rewriteCode(b, m, Options{NoPauth: true}, nil); n != 2 {
 		t.Fatalf("rewrote %d, want 2", n)
 	}
 	if got := words(b, m.foff+0x2000, m.foff+0x2004); !slices.Equal(got, []uint32{stubLoad, stubBranch}) {
@@ -296,7 +376,7 @@ func TestRewriteCodeLdar(t *testing.T) {
 	for _, o := range []Options{{}, {Ldar: true}} {
 		b, m := pauthImage("/usr/lib/libobjc.A.dylib")
 		binary.LittleEndian.PutUint32(b[m.foff+0x1004:], 0xF8BFC020) // ldapr x0, [x1]
-		rewriteCode(b, m, o)
+		rewriteCode(b, m, o, nil)
 		want := uint32(0xF8BFC020)
 		if o.Ldar {
 			want = 0xC8DFFC20
@@ -309,7 +389,7 @@ func TestRewriteCodeLdar(t *testing.T) {
 
 func TestRewritePauthKeepsCorecrypto(t *testing.T) {
 	b, m := pauthImage("/usr/lib/system/libcorecrypto.dylib")
-	if n := rewriteCode(b, m, Options{Ldar: true}); n != 0 {
+	if n := rewriteCode(b, m, Options{Ldar: true}, nil); n != 0 {
 		t.Errorf("rewrote %d in corecrypto, whose FIPS self-test hashes its code", n)
 	}
 }
@@ -347,6 +427,39 @@ func TestMalformedCacheHeader(t *testing.T) {
 			le.PutUint32(b[0x13c:], 1)
 			le.PutUint64(b[0x40+24:], 0x2000) // slide info offset
 			le.PutUint64(b[0x40+32:], 0x100)  // slide info size
+		}},
+		{"rebase chain out of its mapping", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x80)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x80+8:], 0x100)   // mapping size
+			le.PutUint64(b[0x80+24:], 0x180)  // slide info offset
+			le.PutUint64(b[0x80+32:], 0x40)   // slide info size
+			le.PutUint32(b[0x180:], 5)        // version
+			le.PutUint32(b[0x180+4:], 0x1000) // page size
+			le.PutUint32(b[0x180+8:], 1)      // pages
+			le.PutUint16(b[0x180+24:], 0x120) // inside the file, past the mapping's 0x100 bytes
+			le.PutUint64(b[0x120:], 1<<63)    // a plain rebase entry
+		}},
+		{"rebase chain link out of its mapping", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x80)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x80+8:], 0x100)   // mapping size
+			le.PutUint64(b[0x80+24:], 0x180)  // slide info offset
+			le.PutUint64(b[0x80+32:], 0x40)   // slide info size
+			le.PutUint32(b[0x180:], 5)        // version
+			le.PutUint32(b[0x180+4:], 0x100)  // page size
+			le.PutUint32(b[0x180+8:], 1)      // pages
+			le.PutUint16(b[0x180+24:], 0x20)  // first pointer inside the mapping
+			le.PutUint64(b[0x20:], 32<<52)    // next link 256 bytes past the mapping
+		}},
+		{"slide info zero page size", func(b []byte) {
+			le.PutUint32(b[0x138:], 0x80)
+			le.PutUint32(b[0x13c:], 1)
+			le.PutUint64(b[0x80+8:], 0x100)
+			le.PutUint64(b[0x80+24:], 0x180)
+			le.PutUint64(b[0x80+32:], 0x40)
+			le.PutUint32(b[0x180:], 5)
+			le.PutUint32(b[0x180+8:], 1)
 		}},
 		{"rebase chain out of the file", func(b []byte) {
 			le.PutUint32(b[0x138:], 0x80)
@@ -536,6 +649,120 @@ func TestPhonePatchesAreTheIPhonesAlone(t *testing.T) {
 			t.Errorf("%s: patches %v, want %d", c.name, activePatches, c.want)
 		}
 	}
+}
+
+func macIconRetryFixture(t *testing.T) (string, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	write := func(rel string, data []byte) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("System/Library/CoreServices/SystemVersion.plist", []byte(`<plist version="1.0"><dict><key>ProductName</key><string>macOS</string></dict></plist>`))
+	write("System/Library/Caches/idroid/cache-patches.version", []byte("mac-4\n"))
+	header := make([]byte, 0x2000)
+	copy(header, "dyld_v1  arm64e")
+	uuid, _ := hex.DecodeString("c208f2eb29b03d9eba5645fd90e37b16")
+	copy(header[0x58:], uuid)
+	le.PutUint32(header[0x10:], 0x100)
+	le.PutUint32(header[0x14:], 1)
+	le.PutUint64(header[0x100:], macNativeGlyphAddr&^0xfff)
+	le.PutUint64(header[0x108:], 0x1000)
+	le.PutUint64(header[0x110:], 0x1000)
+	le.PutUint32(header[0x1000+(macNativeGlyphAddr&0xfff):], 0x5280001A)
+	write("System/Library/dyld/dyld_shared_cache_arm64e", header)
+	const index = "private/var/folders/ab/user/C/com.apple.iconservices/store.index"
+	write(index, []byte("stale"))
+	return root, filepath.Join(root, index), filepath.Join(root, filepath.Dir(index))
+}
+
+// A retry state that cannot be written must not defer the removal to a later
+// boot: that boot would take an index IconServices rebuilt after the patch for
+// a stale one and delete it.
+func TestMacIconIndexRemovedWhenRetryStateCannotBeWritten(t *testing.T) {
+	root, index, _ := macIconRetryFixture(t)
+	// The state file is replaced by an atomic rename, which cannot replace a
+	// directory, so this makes the write fail while the stamp's directory stays
+	// writable.
+	if err := os.MkdirAll(filepath.Join(root, macIconIndexRetryFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacCachePatches(root); err != nil {
+		t.Fatalf("a retry state that cannot be written must not fail the upgrade: %v", err)
+	}
+	if _, err := os.Stat(index); !os.IsNotExist(err) {
+		t.Fatalf("expected the index to be removed, got %v", err)
+	}
+	stamp, err := os.ReadFile(filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(stamp) != macCachePatchVersion {
+		t.Fatalf("expected the upgrade stamp to advance to %q, got %q", macCachePatchVersion, stamp)
+	}
+}
+
+func TestMacIconIndexRetriesOnlyUnchangedIndexes(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory modes")
+	}
+	old := activePatches
+	defer func() { activePatches = old }()
+
+	t.Run("retry failed removal", func(t *testing.T) {
+		root, index, indexDir := macIconRetryFixture(t)
+		if err := os.Chmod(indexDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(indexDir, 0o755) })
+		if err := refreshMacCachePatches(root); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(index); err != nil {
+			t.Fatalf("expected failed removal to leave index for retry: %v", err)
+		}
+		if err := os.Chmod(indexDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := refreshMacCachePatches(root); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(index); !os.IsNotExist(err) {
+			t.Fatalf("stale icon index survived retry: %v", err)
+		}
+	})
+
+	t.Run("keep regenerated index", func(t *testing.T) {
+		root, index, indexDir := macIconRetryFixture(t)
+		if err := os.Chmod(indexDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(indexDir, 0o755) })
+		if err := refreshMacCachePatches(root); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(indexDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(index, index+".old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(index, []byte("fresh"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := refreshMacCachePatches(root); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(index); err != nil || string(b) != "fresh" {
+			t.Fatalf("regenerated icon index was removed or changed: %q, %v", b, err)
+		}
+	})
 }
 
 func TestMacIconIndexUpgrade(t *testing.T) {
@@ -869,7 +1096,7 @@ func TestRewriteCodeSoftPacga(t *testing.T) {
 			if o.SoftPacga {
 				want = c.udf
 			}
-			rewriteCode(b, m, o)
+			rewriteCode(b, m, o, nil)
 			if got := binary.LittleEndian.Uint32(b[off:]); got != want {
 				t.Errorf("%+v: %#08x became %#08x, want %#08x", o, c.insn, got, want)
 			}
@@ -889,6 +1116,8 @@ func TestCoresDiffer(t *testing.T) {
 		{"one answer, cpu 2 to 6 not asked", []coreCode{{0, a, false}, {1, a, false}, {7, a, false}}, false, "cpu 0-1 d4d45480, cpu 7 d4d45480"},
 		{"all trap", []coreCode{{0, 0, true}, {1, 0, true}}, false, "cpu 0-1 traps"},
 		{"two core types", []coreCode{{0, a, false}, {1, a, false}, {2, b, false}}, true, "cpu 0-1 d4d45480, cpu 2 ee31d2fc"},
+		{"one answer, two children", []coreCode{{0, a, false}, {1, a, false}, {0, a, false}, {1, a, false}}, false, "cpu 0-1 d4d45480, cpu 0-1 d4d45480"},
+		{"a key for each thread", []coreCode{{0, a, false}, {1, a, false}, {0, b, false}, {1, b, false}}, true, "cpu 0-1 d4d45480, cpu 0-1 ee31d2fc"},
 		{"a code of 0 and a trap", []coreCode{{0, 0, false}, {1, 0, true}}, true, "cpu 0 00000000, cpu 1 traps"},
 	} {
 		if got := coresDiffer(c.cores); got != c.differ {
@@ -906,6 +1135,16 @@ func TestPacgaByCore(t *testing.T) {
 	t.Logf("PACGA: %q", describeCores(cores))
 	if want := runtime.GOARCH == "arm64" && runtime.GOOS != "darwin"; want != (len(cores) > 0) {
 		t.Errorf("%d cores answered on %s/%s", len(cores), runtime.GOOS, runtime.GOARCH)
+	}
+	// Both children asked every core.
+	asked := map[int]int{}
+	for _, c := range cores {
+		asked[c.cpu]++
+	}
+	for cpu, n := range asked {
+		if n != 2 {
+			t.Errorf("cpu %d answered %d times, want 2", cpu, n)
+		}
 	}
 }
 

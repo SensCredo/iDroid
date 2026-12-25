@@ -3,10 +3,26 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <poll.h>
 #include <pthread.h>
 #include <ucontext.h>
 
 namespace idroid {
+
+// Darwin arm64 siginfo_t, bsd/sys/signal.h. Shared by signal delivery and waitid.
+struct DarwinSigInfo {
+  int32_t signo;
+  int32_t err;
+  int32_t code;
+  int32_t pid;
+  uint32_t uid;
+  int32_t status;
+  uint64_t addr;
+  uint64_t value;
+  int64_t band;
+  uint64_t pad[7];
+};
+static_assert(sizeof(DarwinSigInfo) == 104);
 
 // At the base of every guest thread's 256 KiB-aligned alternate signal stack.
 // [base, base + kAltStackOffset) sits below sigaltstack so signals can never overwrite
@@ -143,6 +159,10 @@ int thread_resume_port(uint32_t port);
 int thread_terminate_port(uint32_t port);
 // This thread is being ended by thread_terminate: a wait should end without taking anything.
 bool thread_ending();
+// Safe points in host waits that do not return through call_leave.
+void end_if_terminating();
+// Request termination of all other guest threads. True once none remain.
+bool stop_exec_siblings();
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 // `out` (room for `*count` words); `*count` becomes the words written.
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);
@@ -171,10 +191,13 @@ void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr);
 int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_addr);
 int guest_sigsuspend(ThreadHost* th, uint32_t dmask);
+int guest_masked_poll(ThreadHost* th, uint32_t dmask, pollfd* fds, nfds_t count, int timeout);
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr);
 bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
 bool guest_signal_is_caught(int dsig);
 bool guest_signal_has_pending(ThreadHost* th);
+// The signals pending for the thread and blocked (sigpending), as a Darwin 32-bit mask.
+uint32_t guest_sigpending(ThreadHost* th);
 bool guest_sigchld_autoreap();
 void guest_signals_set_mask(ThreadHost* th, uint32_t dmask);
 void guest_signals_reset_default(uint32_t dmask);
@@ -215,9 +238,15 @@ extern "C" void idroid_enter_guest_state(const uint64_t* state) __attribute__((n
 extern "C" void idroid_fast_svc_entry();
 // Store one word at a checked guest address, returning -1 on SIGSEGV/SIGBUS.
 extern "C" int idroid_guest_store32(void* addr, uint32_t value);
+// Fault-contained copy into guest memory: returns 0, or -1 when a store faults.
+extern "C" int idroid_guest_write(void* dst, const void* src, size_t n);
 // Fault-contained 32-bit atomic compare-exchange on aligned guest memory (entry.S).
 // Returns 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.
 extern "C" int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired);
+// Fault-contained load-acquire and store-release (1, 2, 4, or 8 bytes) on guest memory (entry.S).
+// Return 0 on success, -1 on SIGSEGV/SIGBUS.
+extern "C" int idroid_guest_load_acq(const void* addr, uint64_t* out, unsigned size);
+extern "C" int idroid_guest_store_rel(void* addr, uint64_t val, unsigned size);
 extern "C" char idroid_guest_word_fault_lo[];
 extern "C" char idroid_guest_word_fault_hi[];
 extern "C" char idroid_guest_word_recover[];

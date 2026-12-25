@@ -20,6 +20,7 @@ import java.io.FilterInputStream;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class SileoBootstrapTest {
@@ -116,11 +117,14 @@ public final class SileoBootstrapTest {
     private static void download(Path tmp) throws Exception {
         byte[] a = "bootstrap".getBytes(StandardCharsets.UTF_8), b = "package".getBytes(StandardCharsets.UTF_8);
         List<SileoDownload.Item> items = SileoDownload.parse(
-                "a.tar.zst\t" + a.length + "\t" + sha256(a) + "\thttps://one.invalid/a\n"
+                "a.tar.zst\t" + a.length + "\t" + sha256(a).toUpperCase(Locale.ROOT) + "\thttps://one.invalid/a\n"
                 + "b.deb\t" + b.length + "\t" + sha256(b) + "\thttps://two.invalid/b\n");
         check(items.size() == 2 && items.get(1).url.equals("https://two.invalid/b"), "listing parsed");
+        String notHex = String.join("", java.util.Collections.nCopies(64, "z"));
         for (String bad : new String[] {"", "x\t1\t" + sha256(a) + "\thttp://plain.invalid/x\n",
-                "../x\t1\t" + sha256(a) + "\thttps://one.invalid/x\n", "x\tmany\t" + sha256(a) + "\thttps://one.invalid/x\n"}) {
+                "../x\t1\t" + sha256(a) + "\thttps://one.invalid/x\n", "x\tmany\t" + sha256(a) + "\thttps://one.invalid/x\n",
+                "x\t-1\t" + sha256(a) + "\thttps://one.invalid/x\n", "\t1\t" + sha256(a) + "\thttps://one.invalid/x\n",
+                "x\t1\t" + notHex + "\thttps://one.invalid/x\n"}) {
             try {
                 SileoDownload.parse(bad);
                 throw new AssertionError("accepted listing: " + bad);
@@ -196,6 +200,26 @@ public final class SileoBootstrapTest {
     public static void main(String[] args) throws Exception {
         Path tmp = Files.createTempDirectory("sileo-bootstrap-test");
         try {
+            // A header cut short is not a zero-filled terminator.
+            try {
+                SileoBootstrap.extractTar(new ByteArrayInputStream(new byte[100]),
+                        tmp.resolve("truncated-tar").toFile(), SileoBootstrap::setPosixMode);
+                throw new AssertionError("truncated tar header accepted");
+            } catch (java.io.EOFException expected) { }
+            // An unresolved hard-link source doesn't prevent the next regular file from unpacking.
+            Path hardLinkRoot = Files.createDirectory(tmp.resolve("hard-link-root"));
+            Files.createSymbolicLink(hardLinkRoot.resolve("source"), hardLinkRoot.resolve("missing"));
+            Path existing = Files.write(hardLinkRoot.resolve("alias"), new byte[]{7});
+            ByteArrayOutputStream hardLinkTar = new ByteArrayOutputStream();
+            writeTarEntry(hardLinkTar, "alias", 0644, (byte) '1', "source", null);
+            writeTarEntry(hardLinkTar, "later", 0644, (byte) '0', null, new byte[]{9});
+            hardLinkTar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(hardLinkTar.toByteArray()),
+                    hardLinkRoot.toFile(), SileoBootstrap::setPosixMode);
+            check(Arrays.equals(Files.readAllBytes(existing), new byte[]{7}), "unresolved link preserves destination");
+            check(Arrays.equals(Files.readAllBytes(hardLinkRoot.resolve("later")), new byte[]{9}),
+                    "later regular file extracted");
+
             File root = tmp.resolve("root").toFile();
             SileoBootstrap.Archive apk1 = archive(buildSampleTar("v1"));
             SileoBootstrap.Archive apk2 = archive(buildSampleTar("v2-upgraded"));

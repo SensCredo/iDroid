@@ -8,6 +8,7 @@
 // SIGSEGV (SEGV_ACCERR).
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -54,6 +55,7 @@ bool mac() { return false; }
 namespace memobj {
 bool prepare_write(uint64_t, uint64_t) { return false; }
 void forget_region(uint64_t, uint64_t) {}
+void note_fresh(uint64_t, uint64_t) {}
 void on_unmap(uint64_t addr, uint64_t len) {
   // Deterministic TOCTOU probe: while vm::map_anon(VM_FLAGS_FIXED) is between its free check
   // and mmap(MAP_FIXED), simulate another thread calling vm::allocate() after g_alloc_cur was
@@ -264,10 +266,52 @@ static void test_mono_trampoline_stress() {
         "multithreaded Mono allocate/deallocate/fixed-remap stress has zero overlaps");
 }
 
+// A host SIGSEGV on an allocated guest page is a protection failure whatever its code
+// (Android 4.19's speculative faults say SEGV_MAPERR); a free page, an address outside the
+// guest, or a signal sent by kill or sigqueue is not.
+static void test_fault_classification() {
+  uint64_t base = vm::allocate(2 * vm::kPage, vm::kAllocHint);
+  check(base != 0, "allocate 2-page range for fault classification");
+  if (!base) return;
+  vm::mark(base + vm::kPage, vm::kPage, false);
+  check(vm::fault_is_protection(SEGV_ACCERR, base) && vm::fault_is_protection(SEGV_MAPERR, base),
+        "an allocated page's fault is a protection failure, ACCERR or MAPERR");
+  check(!vm::fault_is_protection(SEGV_ACCERR, base + vm::kPage) &&
+            !vm::fault_is_protection(SEGV_MAPERR, base + vm::kPage),
+        "a free page's fault is not");
+  check(!vm::fault_is_protection(SEGV_ACCERR, 8), "an address outside the guest is not");
+  check(!vm::fault_is_protection(SI_USER, base) && !vm::fault_is_protection(SI_TKILL, base) &&
+            !vm::fault_is_protection(SI_QUEUE, base),
+        "a signal sent by kill or sigqueue is not");
+  vm::mark(base, vm::kPage, false);
+  check(!vm::fault_is_protection(SEGV_ACCERR, base), "nor a page once released");
+}
+
+// A claim above the nesting reservation, even one that is kept across
+// exec, must still be visible to the next reset. Exercise both paths twice
+// so a stale bound either leaving high bits set or losing counts is caught.
+static void test_exec_reservations() {
+  constexpr uint64_t lo = vm::kGuestLo + 65 * vm::kPage;
+  const uint64_t hi = vm::guest_hi() - vm::kPage;
+  const vm::Range keep{hi, hi + vm::kPage};
+  for (int i = 0; i < 2; ++i) {
+    check(vm::claim_if_free(lo, vm::kPage) && vm::claim_if_free(hi, vm::kPage),
+          "the low and high reservations are available");
+    vm::reset_keeping(&keep, 1);
+    check(vm::is_free(lo, vm::kPage) && !vm::is_free(hi, vm::kPage) && vm::mapped_bytes() == vm::kPage,
+          "exec keeps exactly the retained high page");
+    vm::reset();
+    check(vm::is_free(hi, vm::kPage) && !vm::is_free(vm::kNestingStart, vm::kPage) && !vm::mapped_bytes(),
+          "full reset frees the retained page and leaves the commpage reservation");
+  }
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   vm::reserve_all();
+  test_exec_reservations();
   test_claim_if_free_unit();
+  test_fault_classification();
   test_deterministic_fixed_claim_toctou();
   test_concurrent_fixed_exclusivity();
   test_mono_trampoline_stress();

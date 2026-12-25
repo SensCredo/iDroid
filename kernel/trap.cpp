@@ -24,15 +24,20 @@ namespace {
 // memory, which is this process's memory).
 void log_frames(int tid, const ucontext_t* uc) {
   char buf[1024];
+  constexpr int kCap = static_cast<int>(sizeof buf) - 1;
   int n = snprintf(buf, sizeof buf, "[%d]   from %#llx lr %#llx", tid, (unsigned long long)uc->uc_mcontext.pc,
                    (unsigned long long)uc->uc_mcontext.regs[30]);
+  if (n < 0) n = 0;
+  else if (n > kCap) n = kCap;
   uint64_t fp = uc->uc_mcontext.regs[29];
   for (int i = 0; i < 24 && !(fp & 7) && vm::range_in_guest(fp, 16); ++i) {
     uint64_t f[2];
     memcpy(f, reinterpret_cast<void*>(fp), 16);
     if (f[1] == 0) break;
-    n += snprintf(buf + n, sizeof buf - n, " %#llx", (unsigned long long)(f[1] & 0xffffffffffull));
-    if (n >= static_cast<int>(sizeof buf) - 24 || f[0] <= fp) break;
+    int wrote = snprintf(buf + n, sizeof buf - n, " %#llx", (unsigned long long)(f[1] & 0xffffffffffull));
+    if (wrote < 0) break;
+    n = wrote >= kCap - n ? kCap : n + wrote;
+    if (n >= kCap - 24 || f[0] <= fp) break;
     fp = f[0];
   }
   logf("%s", buf);
@@ -147,6 +152,7 @@ static void call(ucontext_t* uc) {
         case gen::B_readv: case gen::B_readv_nocancel:
         case gen::B_writev: case gen::B_writev_nocancel:
         case gen::B_wait4: case gen::B_wait4_nocancel:
+        case gen::B_waitid: case gen::B_waitid_nocancel:
         case gen::B_accept: case gen::B_accept_nocancel:
         case gen::B_recvfrom: case gen::B_recvfrom_nocancel:
         case gen::B_recvmsg: case gen::B_recvmsg_nocancel:

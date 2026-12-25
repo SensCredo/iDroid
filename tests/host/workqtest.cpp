@@ -49,6 +49,7 @@
 
 namespace idroid {
 char g_exe_path[1024];  // the test replaces kernel/main.cpp
+bool g_carplay = false;
 }
 
 namespace {

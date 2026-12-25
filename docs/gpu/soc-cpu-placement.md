@@ -57,7 +57,7 @@ list. With no eventfd the hint keeps its own periodic scan. Core window, transla
 display threads take the first slots; within the vGPU tier, recently active threads (with
 single-tick hysteresis) and held or newly spawned control, `ring0` and `lane` workers
 outrank sleeping `rvg-queue-*` threads, while held members stay put at idle so `setThreads`
-does not ping-pong. If background workers change but the same 32 threads make the cut, the
+does not ping-pong. If background workers change but the same threads make the cut, the
 session stays as it is. When the process TID list is unchanged and the session remains
 intact, an accepted smaller cap is retained across same-TID rotations.
 
@@ -77,9 +77,11 @@ cluster). Two things about that reading decide whether a placement happens at al
   fine on its own — the kernel intersects it with what may run — but it is the wrong mask to
   log, and nothing of it may run is a refusal (`EINVAL`, e.g. an app whose cpuset the system
   server has narrowed). So the plan intersects the policies' CPUs with the CPUs this process may
-  run on at all — `/proc/self/status`'s `Cpus_allowed_list` intersected with
+  run on at all — the union of live threads' affinity masks in `/proc/self/task` (falling back
+  to `/proc/self/status`'s `Cpus_allowed_list` if `/proc/self/task` cannot be read) intersected with
   `/sys/devices/system/cpu/online`, since a cpuset keeps a bit for a CPU that has since gone
-  offline — and drops a cluster with none left.
+  offline and `/proc/self/status` reflects only the thread-group leader's affinity — and drops a
+  cluster with none left.
 - A P set of every CPU is no placement: two syscalls a thread for a mask that goes stale when a
   CPU goes offline. A symmetric CPU has no P set, and neither has a CPU whose one faster cluster
   is offline.
@@ -103,11 +105,19 @@ MT6991) from disabling pinning. Because Linux returns `-EBUSY` on `cpuinfo_max_f
 sole CPU of a single-CPU policy (such as a prime core) is hotplugged offline, `GpuPerf` retains
 and merges observed `cpufreq` policies across replans so a prime policy seen while online stays
 in the known hardware topology; a policy already offline before startup cannot be observed from
-sysfs until that CPU comes online. `GpuPerf` also re-evaluates `Cpus_allowed_list` and
+sysfs until that CPU comes online. `GpuPerf` also re-evaluates the process's allowed CPUs and
 `/sys/devices/system/cpu/online` dynamically rather than latching a single startup plan, clearing
 cached placement state, unpinning previously pinned frame threads if the live P set drops below
 three, and repairing affinity masks whenever the allowed CPU set changes or a thread's affinity
-drifts after a background-to-foreground cpuset reset.
+drifts after a background-to-foreground cpuset reset. Taking the union across `/proc/self/task`
+prevents single-thread affinity pins on the thread-group leader from looking like a 1-CPU process
+cpuset and thrashing frame-thread placement. When Android excludes an online CPU from the process
+cpuset (such as a `0-6` foreground cpuset on an 8-core SoC), `GpuPerf` caches the online CPU mask
+and a minimal set of unpinned witness threads from the last full scan so `QueueCreate` bursts and
+new client connections inside the 500 ms cooldown verify stability in O(1) instead of repeatedly
+walking `/proc/self/task`, falling back immediately to a full scan whenever `online` or a
+witness's affinity changes or the cooldown expires (widening confined to a non-witness thread is
+picked up on the next eligible full scan once the cooldown expires).
 
 ## What a Snapdragon 8s Gen 4 says
 

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Darwin Internet sockets and Network.framework's network path queries.
+#ifdef __ANDROID__
+#include <android/api-level.h>
+#endif
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <linux/errqueue.h>
+#include <linux/filter.h>
 #include <linux/tcp.h>
 #include <net/if.h>
 #include <sys/eventfd.h>
@@ -47,6 +51,7 @@
 #include "network_route.h"
 #include "path.h"
 #include "shm.h"
+#include "tcp_endpoints.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -77,7 +82,8 @@ NetworkRoute network_route() {
   NetworkRoute route{net_ipv4_source()};
   if (!route.addr || !dns_publisher_alive()) return route;
   char file[path::kMax + 32];
-  snprintf(file, sizeof file, "%s/../network-v4", path::root());
+  int flen = snprintf(file, sizeof file, "%s/../network-v4", path::root());
+  if (flen < 0 || static_cast<size_t>(flen) >= sizeof file) return route;
   if (FILE* f = fopen(file, "rb")) {
     uint32_t entry[4];
     while (fread(entry, sizeof entry, 1, f) == 1) {
@@ -192,8 +198,12 @@ struct SocketMeta {
   std::atomic<bool> hdrincl{false};
   // A Darwin AF_MULTIPATH socket, carried by a dual-stack TCP socket (open_socket).
   std::atomic<bool> multipath{false};
+  std::atomic<uint64_t> carplay{0};  // bound (epoch, peer) for the sender's dedicated sockets
+  std::atomic<bool> carplay_callback{false};  // an ephemeral port bound on the scoped address
   // SO_SNDBUF, SO_RCVBUF as the guest set them (0: never set; socket_buffer).
   std::atomic<int32_t> buf_size[2]{};
+  // SO_SNDLOWAT, SO_RCVLOWAT as XNU keeps them (0: never set; socket_lowat).
+  std::atomic<int32_t> lowat[2]{};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -878,12 +888,24 @@ ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
   return static_cast<ssize_t>(std::min<size_t>(dst_cap, 20 + cap_icmp_len));
 }
 
+// Android 10 and later deny ordinary app UIDs access to /proc/net.
+// Keep the route-table fallback for shell, root and standalone Linux.
+bool proc_routes_allowed() {
+#ifdef __ANDROID__
+  static const int api = android_get_device_api_level();
+  const uid_t app_id = getuid() % 100000;  // Android's per-user UID range
+  if (api >= 29 && app_id >= 10000 && app_id <= 19999) return false;
+#endif
+  return true;
+}
+
 // Resolve the active non-loopback host interface backing guest en0 (index 4).
 // Prefers non-point-to-point broadcast/multicast interfaces (wlan0/eth0) so link-local IPv6
 // and multicast traffic on en0 are not misrouted to a point-to-point TUN overlay.
 uint32_t default_host_ifindex() {
   uint32_t best = 0, fallback_p2p = 0;
-  const uint32_t src4 = net_ipv4_source();
+  const auto link = wifi::carplay_link();
+  const uint32_t src4 = link ? link.local : net_ipv4_source();
   ifaddrs* list = nullptr;
   if (getifaddrs(&list) == 0 && list) {
     auto is_p2p_name = [&](const char* name) {
@@ -908,7 +930,12 @@ uint32_t default_host_ifindex() {
         }
       }
     }
-    if (best <= 1) {
+    if (link) {
+      freeifaddrs(list);
+      return best;  // never substitute an unrelated interface for the hotspot
+    }
+    const bool probe_routes = best <= 1 && proc_routes_allowed();
+    if (probe_routes) {
       if (FILE* rf = fopen("/proc/net/route", "r")) {
         char line[256];
         (void)fgets(line, sizeof line, rf);
@@ -927,7 +954,7 @@ uint32_t default_host_ifindex() {
         fclose(rf);
       }
     }
-    if (best <= 1) {
+    if (probe_routes && best <= 1) {
       if (FILE* rf6 = fopen("/proc/net/ipv6_route", "r")) {
         char line[256];
         while (fgets(line, sizeof line, rf6)) {
@@ -1992,8 +2019,30 @@ constexpr uint32_t kDarwinCmsgHeader = 12;
 constexpr uint32_t kMaxPassedFds = 253;  // Linux's SCM_MAX_FD
 constexpr uint32_t darwin_cmsg_align(uint32_t n) { return (n + 3) & ~3u; }
 
-// The guest's control messages as Linux's, into `out`. Returns 0 or a Darwin errno.
-int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
+// What XNU makes of a control message it has no use for depends on the socket
+// (tests/abi/sendcontrol.c). A datagram to the network goes out without it, also where its
+// length is wrong: Network.framework gives each packet its traffic class so
+// (SO_TRAFFIC_CLASS), and the class only orders packets in the interface's queue, which is
+// the host's. Only an IPv6 socket refuses an IPv6 option it does not know. A local socket
+// takes descriptors and nothing else. (One that stands for a loopback UDP port, lo_convert,
+// does not get here: its sends leave the control messages out.)
+enum class ControlFor { kIPv4Datagram, kIPv6Datagram, kLocal, kOther };
+ControlFor control_for(int fd) {
+  int domain = 0, type = 0;
+  socklen_t n = sizeof domain;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &n) != 0) return ControlFor::kOther;
+  if (domain == AF_UNIX) return ControlFor::kLocal;
+  n = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) != 0 || type != SOCK_DGRAM) return ControlFor::kOther;
+  return domain == AF_INET    ? ControlFor::kIPv4Datagram
+         : domain == AF_INET6 ? ControlFor::kIPv6Datagram
+                              : ControlFor::kOther;
+}
+
+// The guest's control messages for a send on `sock` as Linux's, into `out`. Returns 0 or a
+// Darwin errno.
+int control_to_host(int sock, uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
+  if (len < kDarwinCmsgHeader) return d::EINVAL_;
   if (!vm::range_in_guest(addr, len)) return d::EFAULT_;
   const uint8_t* p = gp<uint8_t>(addr);
   std::vector<int> fds;
@@ -2013,7 +2062,11 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     memcpy(&clen, p + at, 4);
     memcpy(&level, p + at + 4, 4);
     memcpy(&type, p + at + 8, 4);
-    if (clen < kDarwinCmsgHeader || clen > len - at) return d::EINVAL_;
+    if (clen < kDarwinCmsgHeader || clen > len - at) {
+      const ControlFor kind = control_for(sock);
+      if (kind == ControlFor::kIPv4Datagram || kind == ControlFor::kIPv6Datagram) break;
+      return d::EINVAL_;
+    }
     const uint8_t* cdata = p + at + kDarwinCmsgHeader;
     const uint32_t dlen = clen - kDarwinCmsgHeader;
     if (level == kDarwinSolSocket && type == SCM_RIGHTS) {
@@ -2026,6 +2079,8 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
         if (torch::is_writable_fd(fd)) return d::EPERM_;
         fds.push_back(fd);
       }
+    } else if (local_dgram(sock)) {
+      return d::EINVAL_;
     } else if (level == IPPROTO_IP && type == kDarwinIpPktInfo) {
       if (dlen < 12) return d::EINVAL_;
       HostCmsg hc{IPPROTO_IP, kLinuxIpPktInfo, 12};
@@ -2083,7 +2138,14 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
       memcpy(hc.payload, &val, sizeof val);
       items.push_back(hc);
     } else {
-      return d::ENOTSUP_;
+      switch (control_for(sock)) {
+        case ControlFor::kIPv4Datagram: break;
+        case ControlFor::kIPv6Datagram:
+          if (level == IPPROTO_IPV6) return d::ENOPROTOOPT_;
+          break;
+        case ControlFor::kLocal: return d::EINVAL_;
+        case ControlFor::kOther: return d::ENOTSUP_;
+      }
     }
     at += darwin_cmsg_align(clen);
   }
@@ -2245,6 +2307,154 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
   return at;
 }
 
+// A CarPlay endpoint is always IPv4, including the IPv4 leg of a dual-stack socket.
+uint32_t carplay_ip(const sockaddr_storage& sa) {
+  if (sa.ss_family == AF_INET) return reinterpret_cast<const sockaddr_in&>(sa).sin_addr.s_addr;
+  if (sa.ss_family != AF_INET6) return 0;
+  const auto& ip = reinterpret_cast<const sockaddr_in6&>(sa).sin6_addr;
+  uint32_t v4 = 0;
+  if (IN6_IS_ADDR_V4MAPPED(&ip)) memcpy(&v4, ip.s6_addr + 12, 4);
+  return v4;
+}
+
+uint64_t carplay_scope(const wifi::CarPlayLink& link) {
+  return uint64_t(link.epoch) << 32 | link.peer;
+}
+
+// A broadcast address can never be the peer. Keep this marker across dup
+// while the panel is binding the socket, and permanently if it may have
+// changed the route without the guest acquiring a valid, watched session.
+constexpr uint64_t kCarPlayBlocked = UINT64_MAX;
+std::atomic<bool> g_has_carplay_sockets{false};
+
+bool scope_carplay(int fd, SocketMeta& meta, const wifi::CarPlayLink& link) {
+  g_has_carplay_sockets.store(true, std::memory_order_release);
+  uint64_t was = 0;
+  if (!meta.carplay.compare_exchange_strong(was, kCarPlayBlocked)) return was == carplay_scope(link);
+
+  // The number may be closed and reused during the round trip. Send a
+  // pinned reference so failure can shut down only the original socket.
+  int pinned = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  auto current = [&] { return socket_meta(fd, false).get() == &meta; };
+  auto result = pinned >= 0 && current() ? wifi::bind_carplay_socket(pinned, link) : wifi::BindResult::kNotSent;
+  bool ok = result == wifi::BindResult::kConfirmed && current() && wifi::watch_carplay_socket(fd, link, pinned);
+  if (ok) meta.carplay.store(carplay_scope(link), std::memory_order_release);
+  else if (result == wifi::BindResult::kNotSent) meta.carplay.store(0, std::memory_order_release);
+  else shutdown(pinned, SHUT_RDWR);
+  if (pinned >= 0) close(pinned);
+  return ok;
+}
+
+// Source selection for mDNS belongs to the datagram. The responder may use
+// this same socket for another interface immediately after a session ends.
+int carplay_mdns(const wifi::CarPlayLink& link, std::vector<uint8_t>& control) {
+  const int display = static_cast<int>(default_host_ifindex());
+  in_pktinfo info{};
+  cmsghdr* selected = nullptr;
+  msghdr msg{};
+  msg.msg_control = control.data();
+  msg.msg_controllen = control.size();
+  for (auto* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    if (c->cmsg_level != IPPROTO_IP || c->cmsg_type != kLinuxIpPktInfo) continue;
+    if (c->cmsg_len != CMSG_LEN(sizeof info)) return d::EINVAL_;
+    // control_to_host already translated the interface. A datagram for
+    // another link (including lo0) need not have a usable display route.
+    memcpy(&info, CMSG_DATA(c), sizeof info);
+    if ((info.ipi_ifindex && info.ipi_ifindex != display) ||
+        (info.ipi_spec_dst.s_addr && info.ipi_spec_dst.s_addr != link.local)) return 0;
+    selected = c;
+  }
+  if (display <= 1 || wifi::carplay_link() != link) return d::err(ENETUNREACH);
+  info.ipi_ifindex = display;
+  info.ipi_spec_dst.s_addr = link.local;
+  if (selected) {
+    memcpy(CMSG_DATA(selected), &info, sizeof info);
+    return 0;
+  }
+  size_t end = control.size();
+  control.resize(end + CMSG_SPACE(sizeof info), 0);
+  auto* c = reinterpret_cast<cmsghdr*>(control.data() + end);
+  c->cmsg_level = IPPROTO_IP;
+  c->cmsg_type = kLinuxIpPktInfo;
+  c->cmsg_len = CMSG_LEN(sizeof info);
+  memcpy(CMSG_DATA(c), &info, sizeof info);
+  return 0;
+}
+
+int route_carplay(int fd, const Address& dst, std::vector<uint8_t>* control = nullptr) {
+  const auto link = wifi::carplay_link();
+  if (!link) {
+    if (!strcmp(g_exe_path, "/usr/libexec/airplayd")) {
+      auto meta = socket_meta(fd, false);
+      if (meta && meta->carplay.load()) return d::err(ENETUNREACH);
+    }
+    return 0;
+  }
+  uint32_t ip = carplay_ip(dst.storage);
+  if (ip && reinterpret_cast<const sockaddr_in&>(dst.storage).sin_port == htons(5353) &&
+      (ip == htonl(0xe00000fb) || (ip == link.peer && !strcmp(g_exe_path, "/usr/sbin/mDNSResponder")))) {
+    if (control) return carplay_mdns(link, *control);
+    if (ip == link.peer) return 0;
+    in_addr local{link.local};
+    return setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &local, sizeof local) ? d::err(errno) : 0;
+  }
+  if (strcmp(g_exe_path, "/usr/libexec/airplayd")) return 0;
+  auto meta = socket_meta(fd, false);
+  if (ip != link.peer) return meta && meta->carplay.load() ? d::err(ENETUNREACH) : 0;
+  return meta && scope_carplay(fd, *meta, link) ? 0 : d::err(ENETUNREACH);
+}
+
+// Keep the negotiated receiver as the only possible source, even before a
+// TCP accept or the first datagram on the sender's ephemeral clock socket.
+// The filter is on our own IPv4 socket and needs no privileged packet socket.
+bool filter_carplay_peer(int fd, uint32_t peer) {
+  sock_filter code[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<uint32_t>(SKF_NET_OFF + 12)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ntohl(peer), 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, UINT32_MAX),
+      BPF_STMT(BPF_RET | BPF_K, 0),
+  };
+  sock_fprog filter{static_cast<unsigned short>(std::size(code)), code};
+  return setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof filter) == 0;
+}
+
+Sys bind_guest(int fd, Address& addr) {
+  const auto link = wifi::carplay_link();
+  auto ordinary = [&] { return host(bind(fd, addr.ptr(), addr.len)); };
+  if (!link || strcmp(g_exe_path, "/usr/libexec/airplayd")) return ordinary();
+  if (addr.storage.ss_family == AF_INET) {
+    auto& a = reinterpret_cast<sockaddr_in&>(addr.storage);
+    if (a.sin_port || (a.sin_addr.s_addr && a.sin_addr.s_addr != link.local)) return ordinary();
+    a.sin_addr.s_addr = link.local;
+  } else if (addr.storage.ss_family == AF_INET6) {
+    auto& a = reinterpret_cast<sockaddr_in6&>(addr.storage);
+    if (a.sin6_port || (!IN6_IS_ADDR_UNSPECIFIED(&a.sin6_addr) && carplay_ip(addr.storage) != link.local))
+      return ordinary();
+    int only = 1;
+    socklen_t len = sizeof only;
+    if (getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, &len) || only) return ordinary();
+    a.sin6_addr.s6_addr[10] = a.sin6_addr.s6_addr[11] = 0xff;
+    memcpy(a.sin6_addr.s6_addr + 12, &link.local, 4);
+  } else {
+    return ordinary();
+  }
+  auto meta = socket_meta(fd, false);
+  if (!meta || !scope_carplay(fd, *meta, link)) return Sys::fail(d::err(ENETUNREACH));
+  if (!filter_carplay_peer(fd, link.peer)) return Sys::fail(d::err(errno));
+  Sys result = ordinary();
+  if (!result.err) meta->carplay_callback.store(true, std::memory_order_release);
+  return result;
+}
+
+bool carplay_callback(int listener, const wifi::CarPlayLink& link,
+                      const sockaddr_storage& local, const sockaddr_storage* peer) {
+  if (!link || strcmp(g_exe_path, "/usr/libexec/airplayd") || carplay_ip(local) != link.local ||
+      (peer && carplay_ip(*peer) != link.peer)) return false;
+  auto meta = socket_meta(listener, false);
+  return meta && meta->carplay_callback.load(std::memory_order_acquire) &&
+         meta->carplay.load(std::memory_order_acquire) == carplay_scope(link);
+}
+
 bool global_ipv6_unreachable(int fd, const sockaddr* sa);
 
 // Preserve ENETUNREACH on failed sends to unreachable global IPv6 destinations without
@@ -2317,7 +2527,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     }
     if (is_icmp_v4_fd(fd)) {
       if (h.control && h.control_len) {
-        if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
+        if (int e = control_to_host(fd, h.control, h.control_len, control)) return Sys::fail(e);
       }
       std::vector<uint8_t> flat;
       for (int32_t i = 0; i < h.count; ++i) {
@@ -2356,10 +2566,13 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     // Datagram sendmsg() checks the host IPv6 route synchronously; skip the per-packet
     // global_ipv6_unreachable() probe socket so UDP/QUIC sends avoid 4 extra syscalls.
     if (h.control && h.control_len && !lo_udp) {
-      if (int e = control_to_host(h.control, h.control_len, control)) return Sys::fail(e);
-      msg.msg_control = control.empty() ? nullptr : control.data();
-      msg.msg_controllen = control.size();
+      if (int e = control_to_host(fd, h.control, h.control_len, control)) return Sys::fail(e);
     }
+    if (h.name && !lo_udp) {
+      if (int e = route_carplay(fd, peer, &control)) return Sys::fail(e);
+    }
+    msg.msg_control = control.empty() ? nullptr : control.data();
+    msg.msg_controllen = control.size();
     int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
     size_t size = 0;
     for (int32_t i = 0; i < h.count; ++i) size += h.iov[i].iov_len;
@@ -2584,7 +2797,7 @@ bool loopback(const sockaddr_storage& ss) {
   return true;  // not an Internet socket: nothing arrives from outside
 }
 
-// Listening sockets take connections from inside the device only. The firmware's launchd
+// Except for a session-bound AirPlay callback, take only local connections. The firmware's launchd
 // listens for lockdownd (62078) and remote pairing on every interface; on the Android device
 // that would put them on its Wi-Fi. Bound to the loopback interface where the host allows it
 // (unprivileged since Linux 5.7), so that nothing from outside is even queued; accept_socket
@@ -2592,6 +2805,18 @@ bool loopback(const sockaddr_storage& ss) {
 Sys listen_socket(int fd, int backlog) {
   int domain = 0;
   socklen_t len = sizeof domain;
+  if (auto link = wifi::carplay_link(); link && !strcmp(g_exe_path, "/usr/libexec/airplayd")) {
+    Address local;
+    if (!getsockname(fd, local.ptr(), &local.len) &&
+        (local.storage.ss_family == AF_INET || local.storage.ss_family == AF_INET6)) {
+      // A listen with no explicit bind also requests an ephemeral port.
+      if (!reinterpret_cast<const sockaddr_in&>(local.storage).sin_port) {
+        Sys bound = bind_guest(fd, local);
+        if (bound.err) return bound;
+      }
+      if (carplay_callback(fd, link, local.storage, nullptr)) return host(listen(fd, backlog));
+    }
+  }
   if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6) &&
       setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0)
     ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
@@ -2609,13 +2834,24 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   char dev[16] = {};
   socklen_t dev_len = sizeof dev;
   bool local = !getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len) && !strcmp(dev, "lo");
-  if (!local && !loopback(peer.storage)) {
-    close(conn);
-    return Sys::fail(d::err(ECONNABORTED));
+  auto meta = socket_meta(fd, false);
+  auto accepted = meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
+  if ((meta && meta->carplay_callback.load()) || (!local && !loopback(peer.storage))) {
+    Address here;
+    const auto link = wifi::carplay_link();
+    if (!accepted || getsockname(conn, here.ptr(), &here.len) ||
+        !carplay_callback(fd, link, here.storage, &peer.storage) ||
+        !wifi::watch_carplay_socket(conn, link)) {
+      meta_close(conn);
+      close(conn);
+      return Sys::fail(d::err(ECONNABORTED));
+    }
+    // An accepted socket shares the listener's session, not its right to listen.
+    accepted->carplay.store(carplay_scope(link), std::memory_order_release);
   }
   set_inert_ctl(conn, false);
   set_local_dgram(conn, false);
-  meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
+  tcp_endpoints::connected(conn);
   // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
   int flags = fcntl(fd, F_GETFL);
   if (flags >= 0 && (flags & O_NONBLOCK)) fcntl(conn, F_SETFL, fcntl(conn, F_GETFL) | O_NONBLOCK);
@@ -2647,6 +2883,10 @@ bool global_ipv6_unreachable(int fd, const sockaddr* sa) {
 }
 
 Sys connect_socket(int fd, Address& dst) {
+  if (int e = route_carplay(fd, dst)) {
+    kevent::socket_ready(fd);
+    return Sys::fail(e);
+  }
   if (!lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr())) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
@@ -2656,8 +2896,10 @@ Sys connect_socket(int fd, Address& dst) {
     threads::BlockingGuard bg(threads::fd_may_block(fd));
     result = host(connect(fd, dst.ptr(), dst.len));
   }
-  if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
-  else kevent::socket_ready(fd);
+  if (!result.err || result.err == d::EINPROGRESS_) {
+    tcp_endpoints::connected(fd);
+    kevent::socket_connecting(fd);
+  } else kevent::socket_ready(fd);
   return result;
 }
 
@@ -2686,6 +2928,7 @@ Sys socket_error(int fd, const uint64_t* a) {
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
+  if (!value) tcp_endpoints::connected(fd);
   return option_result(a, value ? d::err(value) : 0, n);
 }
 
@@ -2723,6 +2966,21 @@ Sys socket_linger(int fd, const uint64_t* a, bool get, bool ticks) {
   return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, &value, sizeof value));
 }
 
+// A new socket's low-water marks on XNU: one mbuf cluster to send (or the buffer, if smaller),
+// one byte to receive.
+constexpr int32_t kLowatDefault[2] = {2048, 1};
+
+// The size the guest reads as the send (0) or receive (1) buffer: what it set, or the host's.
+// -1 with errno on failure.
+int guest_buffer(int fd, int which) {
+  int value = 0;
+  socklen_t n = sizeof value;
+  if (getsockopt(fd, SOL_SOCKET, which ? SO_RCVBUF : SO_SNDBUF, &value, &n)) return -1;
+  if (auto m = socket_meta(fd, false))
+    if (int32_t asked = m->buf_size[which].load(std::memory_order_relaxed)) value = asked;
+  return value;
+}
+
 // SO_SNDBUF and SO_RCVBUF. XNU keeps the size asked for, at most kern.ipc.maxsockbuf
 // (d::kSbMax), and reads it back; it refuses a size below 1. Linux doubles what it is given
 // (its bookkeeping) within net.core.[rw]mem_max and reads that back, so the sizes set are kept
@@ -2734,10 +2992,8 @@ Sys socket_buffer(int fd, const uint64_t* a, bool get, int opt) {
   const int which = opt == SO_RCVBUF;
   int value = 0;
   if (get) {
-    socklen_t n = sizeof value;
-    if (getsockopt(fd, SOL_SOCKET, opt, &value, &n)) return Sys::fail(d::err(errno));
-    if (auto m = socket_meta(fd, false))
-      if (int32_t asked = m->buf_size[which].load(std::memory_order_relaxed)) value = asked;
+    value = guest_buffer(fd, which);
+    if (value < 0) return Sys::fail(d::err(errno));
     return option_result(a, value);
   }
   if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
@@ -2746,7 +3002,43 @@ Sys socket_buffer(int fd, const uint64_t* a, bool get, int opt) {
   value = std::min(value, d::kSbMax);
   auto m = socket_meta(fd, true);
   if (setsockopt(fd, SOL_SOCKET, opt, &value, sizeof value)) return Sys::fail(d::err(errno));
-  if (m && socket_meta(fd, false) == m) m->buf_size[which].store(value, std::memory_order_relaxed);
+  if (m && socket_meta(fd, false) == m) {
+    m->buf_size[which].store(value, std::memory_order_relaxed);
+    // A smaller buffer lowers the low-water mark to its size, and it stays so (socket_lowat);
+    // the host waits for the receive mark too.
+    int32_t mark = m->lowat[which].load(std::memory_order_relaxed);
+    if ((mark ? mark : kLowatDefault[which]) > value) {
+      if (which && setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &value, sizeof value))
+        return Sys::fail(d::err(errno));
+      m->lowat[which].store(value, std::memory_order_relaxed);
+    }
+  }
+  return Sys::ok();
+}
+
+// SO_SNDLOWAT and SO_RCVLOWAT. XNU takes a mark of 1 or more, keeps it at most the buffer's
+// size, and reads it back (tests/abi/sockopt.c). Linux refuses to set the send mark
+// (ENOPROTOOPT), which Network.framework sets to a datagram's size when the datagram would
+// block, before it waits for room to send it again. So both marks are kept in the socket's
+// SocketMeta; the receive mark also goes to the host, whose readiness on a stream waits for
+// that much. Whatever the send mark, a socket is writable when the host's (epoll's) says so.
+Sys socket_lowat(int fd, const uint64_t* a, bool get, int which) {
+  const int buf = guest_buffer(fd, which);
+  if (buf < 0) return Sys::fail(d::err(errno));
+  if (get) {
+    int32_t mark = 0;
+    if (auto m = socket_meta(fd, false)) mark = m->lowat[which].load(std::memory_order_relaxed);
+    return option_result(a, std::min(mark ? mark : kLowatDefault[which], buf));
+  }
+  int value = 0;
+  if (a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+  if (value < 1) return Sys::fail(d::EINVAL_);
+  value = std::min(value, buf);
+  auto m = socket_meta(fd, true);
+  if (which && setsockopt(fd, SOL_SOCKET, SO_RCVLOWAT, &value, sizeof value))
+    return Sys::fail(d::err(errno));
+  if (m && socket_meta(fd, false) == m) m->lowat[which].store(value, std::memory_order_relaxed);
   return Sys::ok();
 }
 
@@ -2856,6 +3148,9 @@ Sys mcast_group_option(int fd, bool get, bool join, uint64_t addr, uint64_t len)
     ip_mreqn mr{};
     memcpy(&mr.imr_multiaddr, sa + 4, 4);
     mr.imr_ifindex = static_cast<int>(hif);
+    if (mr.imr_multiaddr.s_addr == htonl(0xe00000fb) && (!gif || gif == kInterfaceIndex)) {
+      if (auto link = wifi::carplay_link()) mr.imr_address.s_addr = link.local;
+    }
     return host(setsockopt(fd, IPPROTO_IP, join ? 35 /*IP_ADD_MEMBERSHIP*/ : 36 /*IP_DROP_MEMBERSHIP*/,
                            &mr, sizeof mr));
   }
@@ -3086,8 +3381,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case kSoReusePort: return reuse_socket_option(fd, a, get, true);
       case kSoSndBuf: return socket_buffer(fd, a, get, SO_SNDBUF);
       case kSoRcvBuf: return socket_buffer(fd, a, get, SO_RCVBUF);
-      case kSoSndLowat: opt = SO_SNDLOWAT; break;
-      case kSoRcvLowat: opt = SO_RCVLOWAT; break;
+      case kSoSndLowat: return socket_lowat(fd, a, get, 0);
+      case kSoRcvLowat: return socket_lowat(fd, a, get, 1);
       case kSoSndTimeo: opt = SO_SNDTIMEO; is_timeval = true; break;
       case kSoRcvTimeo: opt = SO_RCVTIMEO; is_timeval = true; break;
       case kSoError:
@@ -3190,6 +3485,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         ip_mreqn mr{};
         memcpy(&mr.imr_multiaddr, gp<uint8_t>(a[3]), 4);
         memcpy(&mr.imr_address, gp<uint8_t>(a[3]) + 4, 4);
+        if (mr.imr_multiaddr.s_addr == htonl(0xe00000fb) && !mr.imr_address.s_addr) {
+          if (auto link = wifi::carplay_link()) mr.imr_address.s_addr = link.local;
+        }
         return host(setsockopt(fd, IPPROTO_IP, (opt == 12) ? 35 : 36, &mr, sizeof mr));
       }
       case 7:   // Darwin IP_RECVDSTADDR (XNU bsd/netinet/in.h) -> Linux IP_PKTINFO (8)
@@ -3463,12 +3761,18 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   return host(getsockopt(fd, level, opt, gp<void>(a[3]), len));
 }
 
+constexpr size_t kNecpParametersMax = 2048;  // XNU refuses a client with more (EINVAL)
+
 // The process's NECP descriptors. Like XNU's necp_fd_data (bsd/net/necp_client.c),
 // each open description owns its clients and flows. Its eventfd stays readable
 // as long as any client has an unread result.
 struct NecpClient {
   uint8_t id[16];
   bool read;
+  bool offered;      // another process may claim it (necp_offer)
+  uint16_t nparams;
+  uint64_t claimer;  // the unique id of the process its creator delegated it to, or 0
+  uint8_t params[kNecpParametersMax];
 };
 struct NecpFlow {
   uint8_t id[16], client[16];
@@ -3481,6 +3785,7 @@ struct NecpState {
   shm::Lock lock;
   std::atomic<size_t> nclients{0};  // also sampled to decide whether to watch
   size_t nflows = 0;
+  size_t noffered = 0;
   bool signalled = false;
   NetworkRoute route;
   uint32_t generation = 1;
@@ -3498,6 +3803,19 @@ struct NecpState {
     return nullptr;
   }
 
+  // Drops a client with its flows. False: there is none.
+  bool remove(const uint8_t* id) {
+    auto all = clients();
+    auto c = std::find_if(all.begin(), all.end(), [&](const auto& c) { return !memcmp(c.id, id, 16); });
+    if (c == all.end()) return false;
+    auto f = flows();
+    nflows = std::remove_if(f.begin(), f.end(), [&](const auto& f) { return !memcmp(f.client, id, 16); }) - f.begin();
+    noffered -= c->offered;
+    std::move(c + 1, all.end(), c);
+    nclients = all.size() - 1;
+    return true;
+  }
+
   void sync(int fd) {
     auto all = clients();
     bool unread = std::any_of(all.begin(), all.end(), [](const auto& c) { return !c.read; });
@@ -3510,6 +3828,81 @@ struct NecpState {
     if (n == sizeof count || (n < 0 && errno == EAGAIN)) signalled = unread;
   }
 };
+
+// The clients a process may claim from another (NECP_CLIENT_ACTION_CLAIM). Their creators'
+// descriptors are out of the claimer's reach, so a client delegated to another process is
+// also kept here, until its creator removes it or finds it claimed (necp_withdraw_claimed).
+struct NecpOffers {
+  struct Offer {
+    int32_t creator;  // 0: free
+    bool claimed;
+    uint16_t nparams;
+    uint64_t claimer;
+    uint8_t id[16];
+    uint8_t params[kNecpParametersMax];
+  };
+  shm::Lock lock;
+  Offer offer[32];
+
+  static NecpOffers& get() { return *static_cast<NecpOffers*>(proc::shared_slot("necp-offers", sizeof(NecpOffers))); }
+  Offer* find(const uint8_t* id) {
+    for (auto& o : offer)
+      if (o.creator && !memcmp(o.id, id, 16)) return &o;
+    return nullptr;
+  }
+};
+static_assert(sizeof(NecpOffers) <= 72 * 1024);  // its slot (proc::init_first)
+
+// False: no room. An offer whose creator died with its descriptors open is free again.
+bool necp_offer(const NecpClient& c) {
+  auto& offers = NecpOffers::get();
+  shm::Hold hold(offers.lock);
+  for (auto& o : offers.offer) {
+    if (o.creator && proc::host_pid_of(o.creator) > 0) continue;
+    o.claimed = false;
+    o.nparams = c.nparams;
+    o.claimer = c.claimer;
+    memcpy(o.id, c.id, 16);
+    memcpy(o.params, c.params, c.nparams);
+    o.creator = proc::self_pid();
+    return true;
+  }
+  return false;
+}
+
+// Ends an offer with the client it is for. A forked child that shares the descriptor closes
+// its own: the offer stays the creator's.
+void necp_withdraw(const uint8_t* id) {
+  auto& offers = NecpOffers::get();
+  shm::Hold hold(offers.lock);
+  if (auto* o = offers.find(id); o && o->creator == proc::self_pid()) o->creator = 0;
+}
+
+// A claimed client has left its creator's descriptor, and its unread result with it. The
+// claimer cannot take it out of there, so the creator does before it looks at its clients
+// again, and when its timer samples the route (every three seconds); XNU's claimer does at
+// once. `state` is locked; `fd` is one of its descriptors.
+void necp_withdraw_claimed(NecpState& state, int fd) {
+  if (!state.noffered) return;
+  auto& offers = NecpOffers::get();
+  bool withdrawn = false;
+  {
+    shm::Hold hold(offers.lock);
+    for (size_t i = 0; i < state.nclients;) {
+      const auto& c = state.client[i];
+      auto* o = c.offered ? offers.find(c.id) : nullptr;
+      if (!o || !o->claimed) {
+        ++i;
+        continue;
+      }
+      o->creator = 0;
+      state.remove(o->id);
+      withdrawn = true;
+    }
+  }
+  if (withdrawn) state.sync(fd);
+}
+
 struct NecpDescriptor {
   struct Fd {
     int number;
@@ -3518,7 +3911,12 @@ struct NecpDescriptor {
     bool operator==(int fd) const { return number == fd; }
   };
   struct Unmap {
-    void operator()(NecpState* state) const { munmap(state, sizeof *state); }
+    void operator()(NecpState* state) const {
+      if (state->noffered)
+        for (const auto& c : state->clients())
+          if (c.offered) necp_withdraw(c.id);
+      munmap(state, sizeof *state);
+    }
   };
   std::vector<Fd> fds;
   std::unique_ptr<NecpState, Unmap> state;
@@ -3542,7 +3940,8 @@ NecpDescriptor* necp_descriptor(int fd) {
 // network-dns snapshots never override a later network or Private DNS change.
 bool dns_publisher_alive() {
   char lock_path[path::kMax + 32];
-  snprintf(lock_path, sizeof lock_path, "%s/../network-dns.lock", path::root());
+  int llen = snprintf(lock_path, sizeof lock_path, "%s/../network-dns.lock", path::root());
+  if (llen < 0 || static_cast<size_t>(llen) >= sizeof lock_path) return false;
   int fd = open(lock_path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   struct flock fl{};
@@ -3564,7 +3963,8 @@ bool network_v4_matches_source() {
   uint32_t src = net_ipv4_source();
   if (src == 0) return false;
   char v4_path[path::kMax + 32];
-  snprintf(v4_path, sizeof v4_path, "%s/../network-v4", path::root());
+  int vlen = snprintf(v4_path, sizeof v4_path, "%s/../network-v4", path::root());
+  if (vlen < 0 || static_cast<size_t>(vlen) >= sizeof v4_path) return false;
   FILE* f = fopen(v4_path, "rb");
   if (!f) return false;
   uint32_t rec[4];
@@ -3590,7 +3990,8 @@ size_t read_host_dns4_list(uint32_t out[4]) {
   if (!dns_publisher_alive() || !network_v4_matches_source()) return 0;
   size_t n = 0;
   char dns_path[path::kMax + 32];
-  snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+  int dlen = snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+  if (dlen < 0 || static_cast<size_t>(dlen) >= sizeof dns_path) return 0;
   FILE* f = fopen(dns_path, "r");
   if (!f) return 0;
   char line[128];
@@ -3705,6 +4106,7 @@ void refresh_route() {
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
+    necp_withdraw_claimed(state, desc.fds.front().number);
     bool different = state.route != route || state.dns_hash != dns_hash;
     changed |= different || (generation && generation != state.generation);
     generation = std::max(generation, state.generation + different);
@@ -3770,6 +4172,76 @@ size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out
 }
 constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
 
+// The process a client's parameters delegate it to: NECP_CLIENT_PARAMETER_DELEGATED_UPID, its
+// unique id. 0: none. A value shorter than the id is not one, as in XNU.
+uint64_t necp_delegated_to(const uint8_t* params, size_t size) {
+  constexpr uint8_t kDelegatedUpid = 210;
+  uint64_t upid = 0;
+  uint32_t length;
+  for (size_t at = 0; at + 5 <= size; at += 5 + length) {
+    memcpy(&length, params + at + 1, 4);
+    if (length > size - at - 5) break;
+    if (params[at] == kDelegatedUpid && length >= sizeof upid) memcpy(&upid, params + at + 5, sizeof upid);
+  }
+  return upid;
+}
+
+// NECP_CLIENT_ACTION_CLAIM: takes over a client that was delegated to this process, from
+// another of its descriptors, with its flows and its result as unread or read as it was, or
+// from another process, where nothing has read it yet. It is gone from where it was.
+// g_necp_lock is held.
+Sys necp_claim(NecpDescriptor& to, const uint8_t* id) {
+  const uint64_t self = static_cast<uint64_t>(proc::self_pid());
+  auto& state = *to.state;
+  if (state.nclients == std::size(state.client)) return Sys::fail(d::ENOMEM_);
+  NecpClient client{};
+  std::vector<NecpFlow> flows;
+  bool found = false;
+  for (auto& desc : g_necp) {
+    auto& from = *desc.state;
+    shm::Hold hold(from.lock);
+    auto all = from.clients();
+    auto c = std::find_if(all.begin(), all.end(), [&](const auto& c) { return !memcmp(c.id, id, 16); });
+    if (c == all.end()) continue;
+    if (c->claimer != self) return Sys::fail(d::ENOENT_);
+    client = *c;
+    for (const auto& f : from.flows())
+      if (!memcmp(f.client, id, 16)) flows.push_back(f);
+    from.remove(client.id);
+    from.sync(desc.fds.front().number);
+    // On a descriptor the creator shares with this process (across fork), so also offered:
+    // the claim uses the offer up, as one through the offers would.
+    if (client.offered) {
+      auto& offers = NecpOffers::get();
+      shm::Hold held(offers.lock);
+      if (auto* o = offers.find(id)) o->creator = 0;
+      client.offered = false;
+    }
+    found = true;
+    break;
+  }
+  if (!found) {
+    auto& offers = NecpOffers::get();
+    shm::Hold hold(offers.lock);
+    auto* o = offers.find(id);
+    if (!o || o->claimed || o->claimer != self || proc::host_pid_of(o->creator) <= 0) return Sys::fail(d::ENOENT_);
+    o->claimed = true;
+    memcpy(client.id, id, 16);
+    client.claimer = self;
+    client.nparams = o->nparams;
+    memcpy(client.params, o->params, o->nparams);
+  }
+  start_route_watch();  // subscribe before sampling
+  refresh_route();
+  shm::Hold hold(state.lock);
+  state.client[state.nclients] = client;
+  ++state.nclients;
+  for (const auto& f : flows)
+    if (state.nflows < std::size(state.flow)) state.flow[state.nflows++] = f;
+  state.sync(to.fds.front().number);
+  return Sys::ok();
+}
+
 Sys necp_action(const uint64_t* a) {
   const int fd = static_cast<int>(a[0]);
   std::lock_guard<std::mutex> lock(g_necp_lock);
@@ -3778,7 +4250,7 @@ Sys necp_action(const uint64_t* a) {
   auto* id = gp<uint8_t>(a[2]);
   auto* buf = gp<uint8_t>(a[4]);
   size_t size = a[5];
-  if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
+  if (a[2] && a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
   if (a[1] == 9) {  // COPY_INTERFACE
     // struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
@@ -3788,7 +4260,7 @@ Sys necp_action(const uint64_t* a) {
       uint32_t index, generation, type, delegate, flags, mtu;
     };
     static_assert(sizeof(Interface) == 48);
-    if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
+    if (!a[2] || a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
     Interface iface{};
@@ -3811,18 +4283,20 @@ Sys necp_action(const uint64_t* a) {
   static constexpr uint8_t wildcard[16]{};
   // A copy without an id is the wildcard; one with an id of another length is ERANGE.
   if (copy && a[2] && a[3] != 16) return Sys::fail(d::ERANGE_);
-  if (!copy && a[3] != 16) return Sys::fail(d::EINVAL_);
+  if (!copy && (!a[2] || a[3] != 16)) return Sys::fail(d::EINVAL_);
   const uint8_t* want = a[2] ? id : wildcard;
+  if (action == 19) return necp_claim(*owner, id);  // CLAIM
 
   auto& state = *owner->state;
   if (action == 1) {
-    if (!size) return Sys::fail(d::EINVAL_);
+    if (!size || size > kNecpParametersMax) return Sys::fail(d::EINVAL_);
     start_route_watch();  // subscribe before sampling
     refresh_route();
   } else if (copy && (action == 4 || g_route_source < 0 || g_poll_route_reads)) {
     refresh_route();
   }
   shm::Hold hold(state.lock);
+  necp_withdraw_claimed(state, fd);
   auto clients = state.clients();
   auto flows = state.flows();
   Sys result = Sys::ok();
@@ -3832,18 +4306,41 @@ Sys necp_action(const uint64_t* a) {
       NecpClient c{};
       if (!fill_random(c.id, 16)) return Sys::fail(d::EIO_);
       c.id[9] &= ~1;
+      c.nparams = static_cast<uint16_t>(size);
+      memcpy(c.params, buf, size);
+      c.claimer = necp_delegated_to(c.params, size);
+      if (c.claimer && c.claimer != static_cast<uint64_t>(proc::self_pid())) {
+        // XNU's PRIV_NET_PRIVILEGED_SOCKET_DELEGATE: root, or this entitlement.
+        char value[8];
+        if (proc::cred().euid != 0 &&
+            !trap::entitlement(g_exe_path, "com.apple.private.network.socket-delegate", value, sizeof value))
+          return Sys::fail(d::EPERM_);
+        if (!necp_offer(c)) return Sys::fail(d::ENOMEM_);
+        c.offered = true;
+        ++state.noffered;
+      }
       memcpy(id, c.id, 16);
       state.client[clients.size()] = c;
       state.nclients = clients.size() + 1;
       break;
     }
-    case 2:  // REMOVE
-      state.nflows = std::remove_if(flows.begin(), flows.end(),
-          [&](const auto& f) { return !memcmp(f.client, id, 16); }) - flows.begin();
-      state.nclients = std::remove_if(clients.begin(), clients.end(),
-          [&](const auto& c) { return !memcmp(c.id, id, 16); }) - clients.begin();
+    case 2: {  // REMOVE
+      auto c = std::find_if(clients.begin(), clients.end(), [&](const auto& c) { return !memcmp(c.id, id, 16); });
+      if (c == clients.end()) return Sys::fail(d::ENOENT_);
+      if (c->offered) necp_withdraw(c->id);
+      state.remove(c->id);
       stop_unused_route_watch();
       break;
+    }
+    case 3: {  // COPY_PARAMETERS
+      if (!size || !a[4]) return Sys::fail(d::EINVAL_);
+      const auto* c = state.find(id);
+      if (!c) return Sys::fail(d::ENOENT_);
+      if (size < c->nparams) return Sys::fail(d::EINVAL_);
+      memcpy(buf, c->params, c->nparams);
+      result = Sys::ok(c->nparams);
+      break;
+    }
     case 18:  // REMOVE_FLOW
       state.nflows = std::remove_if(flows.begin(), flows.end(),
           [&](const auto& f) { return !memcmp(f.id, id, 16); }) - flows.begin();
@@ -3949,7 +4446,8 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
   // and a stale file left after panel exit must not override Private DNS either.
   // Only a standalone root without the app's file uses /etc/resolv.conf.
   char dns_path[path::kMax + 32];
-  snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+  int dlen = snprintf(dns_path, sizeof dns_path, "%s/../network-dns", path::root());
+  if (dlen < 0 || static_cast<size_t>(dlen) >= sizeof dns_path) return;
   if (access(dns_path, F_OK) == 0) {
     if (dns_publisher_alive()) {
       if (FILE* f = fopen(dns_path, "r")) {
@@ -4075,6 +4573,27 @@ bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
 bool net_multipath(int fd) { return is_multipath_fd(fd); }
 
+bool stale_carplay_socket(int fd) {
+  if (!g_has_carplay_sockets.load(std::memory_order_acquire)) return false;
+  auto meta = socket_meta(fd, false);
+  uint64_t scope = meta ? meta->carplay.load(std::memory_order_acquire) : 0;
+  return scope && (scope == kCarPlayBlocked || scope != carplay_scope(wifi::carplay_link()));
+}
+
+// Called only when the watched fd goes away. Search after meta_close,
+// under the Wi-Fi lock, so concurrent closes cannot hand the watch back
+// to an already closed alias. Includes duplicates made before the bind.
+int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
+  std::lock_guard<std::mutex> hold(g_meta_lock);
+  for (size_t i = 0; i < g_fd_meta.size(); ++i) {
+    int fd = static_cast<int>(i);
+    if (fd == closing || !g_fd_meta[i] || !g_fd_meta[i]->carplay.load()) continue;
+    struct stat st{};
+    if (!fstat(fd, &st) && st.st_dev == dev && st.st_ino == ino) return fd;
+  }
+  return -1;
+}
+
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
   sockaddr_un local{}, peer{};
@@ -4089,6 +4608,7 @@ bool net_route_fd(int fd) {
 // write and writev are sends too. Keep the whole vector in one datagram and
 // leave the descriptor's blocking mode alone for reads and other holders.
 Sys net_dgram_write(int fd, iovec* iov, int count) {
+  if (stale_carplay_socket(fd)) return Sys::fail(d::err(ENETUNREACH));
   msghdr msg{};
   msg.msg_iov = iov;
   msg.msg_iovlen = count;
@@ -4455,6 +4975,13 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
   if (n >= B___nexus_open && n <= B___channel_set_opt)
     return bluetooth::audio::call(g_exe_path, n, a, out);
   int fd = a[0];
+  // Check before address conversion and before the special mDNS path.
+  if ((n == B_bind || n == B_listen || n == B_connect || n == B_connect_nocancel || n == B_connectx ||
+       n == B_sendto || n == B_sendto_nocancel || n == B_sendmsg || n == B_sendmsg_nocancel || n == B_sendmsg_x) &&
+      stale_carplay_socket(fd)) {
+    *out = Sys::fail(d::err(ENETUNREACH));
+    return true;
+  }
   switch (n) {
     case B_socket: *out = open_socket(a[0], a[1], a[2]); return true;
     case B_socketpair: {
@@ -4534,7 +5061,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         bool done = false;
         if ((e = lo_route(fd, addr, n == B_bind, &done))) *out = Sys::fail(e);
         else if (done) *out = Sys::ok();
-        else if (n == B_bind) *out = host(bind(fd, addr.ptr(), addr.len));
+        else if (n == B_bind) *out = bind_guest(fd, addr);
         else *out = lo_connected(fd, addr, connect_socket(fd, addr));
       }
       return true;
@@ -4592,6 +5119,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       } else {
         r = n == B_getpeername ? getpeername(fd, addr.ptr(), &addr.len)
                               : getsockname(fd, addr.ptr(), &addr.len);
+        if (r >= 0 && n == B_getpeername) tcp_endpoints::connected(fd);
         if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
       }
       if (r >= 0 && dst) addr.write(gp<void>(dst), gp<uint32_t>(len));
@@ -4633,8 +5161,21 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
                         a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0);
       }
       bool dgram = !e && local_dgram(fd);
+      std::vector<uint8_t> control;
+      if (!e && a[4] && !dgram) e = route_carplay(fd, addr, &control);
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
       auto send = [&] {
+        if (!control.empty()) {
+          iovec vec{gp<void>(a[1]), a[2]};
+          msghdr msg{};
+          msg.msg_name = addr.ptr();
+          msg.msg_namelen = addr.len;
+          msg.msg_iov = &vec;
+          msg.msg_iovlen = 1;
+          msg.msg_control = control.data();
+          msg.msg_controllen = control.size();
+          return sendmsg(fd, &msg, sflags);
+        }
         return sendto(fd, gp<void>(a[1]), a[2], sflags, a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0);
       };
       long r = -1;

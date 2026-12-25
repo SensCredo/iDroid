@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -465,6 +466,59 @@ func TestClearSetAside(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("%s is gone: %v", p, err)
 		}
+	}
+}
+
+// macOS sets aside its /tmp, /var/run and /var/boot at every boot too: both the app's
+// `fwprep job` before a boot and `fwprep data` delete what earlier boots left.
+func TestClearSetAsideMac(t *testing.T) {
+	for _, cmd := range []struct {
+		name string
+		run  func(root string) error
+	}{
+		{"job", func(root string) error { return jobCmd([]string{"-root", root}) }},
+		{"data", func(root string) error {
+			// The least of a sealed system volume fwprep data prepares a Data volume from.
+			for _, d := range []string{"System/Library/Templates/Data/private/etc", "System/Library/Templates/Data/private/var/db", "System/Library/xpc", "System/Library/LaunchDaemons", "System/Library/LaunchAgents"} {
+				if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+					return err
+				}
+			}
+			if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"), map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+				return err
+			}
+			return dataCmd([]string{"-root", root})
+		}},
+	} {
+		t.Run(cmd.name, func(t *testing.T) {
+			root := t.TempDir()
+			sv := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+			if err := os.MkdirAll(filepath.Dir(sv), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sv, []byte(`<plist version="1.0"><dict><key>ProductName</key><string>macOS</string></dict></plist>`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			v := filepath.Join(root, "private/var")
+			for _, d := range []string{"dirs_cleaner/Ax/com.apple.launchd.wuaT3KeA9l", "dirs_cleaner/oP", "dirs_cleaner/ze", "folders/vb/T"} {
+				if err := os.MkdirAll(filepath.Join(v, d), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(v, "dirs_cleaner/oP/CalNotificationsAvailable"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.run(root); err != nil {
+				t.Fatalf("fwprep %s: %v", cmd.name, err)
+			}
+			left, err := os.ReadDir(filepath.Join(v, "dirs_cleaner"))
+			if err != nil || len(left) != 0 {
+				t.Errorf("dirs_cleaner: %d left, %v; want it there and empty", len(left), err)
+			}
+			if _, err := os.Stat(filepath.Join(v, "folders/vb/T")); err != nil {
+				t.Errorf("a live directory is gone: %v", err)
+			}
+		})
 	}
 }
 
@@ -960,5 +1014,266 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(outside); !bytes.Equal(got, outsideRaw) {
 		t.Fatalf("symlink target was modified by dataCmd")
+	}
+}
+
+func TestSeedManagedGlobalPrefs(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist")
+
+	// Fresh phone/iPad root: seeds both keys.
+	if err := seedManagedGlobalPrefs(root, false); err != nil {
+		t.Fatal(err)
+	}
+	prefs := readDict(t, path)
+	if prefs[deepFramebufferKey] != false || prefs[arkitPlaneMLKey] != false {
+		t.Fatalf("fresh phone prefs = %#v", prefs)
+	}
+
+	// Existing root with XML plist (as written by GuestFiles.shallowFramebuffer) and an extra
+	// key: merges arkitPlaneMLKey while keeping existing keys and user-overridden values.
+	xml := `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CAEnableDeepFramebuffer</key>
+	<true/>
+	<key>CustomKey</key>
+	<string>keep</string>
+</dict>
+</plist>
+`
+	if err := os.WriteFile(path, []byte(xml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedManagedGlobalPrefs(root, false); err != nil {
+		t.Fatal(err)
+	}
+	prefs = readDict(t, path)
+	if prefs[deepFramebufferKey] != true || prefs[arkitPlaneMLKey] != false || prefs["CustomKey"] != "keep" {
+		t.Fatalf("merged prefs = %#v", prefs)
+	}
+
+	// Existing explicit override for arkitPlaneMLKey is preserved.
+	if err := writePlist(path, map[string]any{deepFramebufferKey: false, arkitPlaneMLKey: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedManagedGlobalPrefs(root, false); err != nil {
+		t.Fatal(err)
+	}
+	prefs = readDict(t, path)
+	if prefs[deepFramebufferKey] != false || prefs[arkitPlaneMLKey] != true {
+		t.Fatalf("override changed: %#v", prefs)
+	}
+
+	// Watch root only seeds CAEnableDeepFramebuffer.
+	watchRoot := t.TempDir()
+	watchPath := filepath.Join(watchRoot, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist")
+	if err := seedManagedGlobalPrefs(watchRoot, true); err != nil {
+		t.Fatal(err)
+	}
+	prefs = readDict(t, watchPath)
+	if prefs[deepFramebufferKey] != false {
+		t.Fatalf("watch %s = %#v, want false", deepFramebufferKey, prefs[deepFramebufferKey])
+	}
+	if _, ok := prefs[arkitPlaneMLKey]; ok {
+		t.Fatalf("watch unexpectedly seeded %s: %#v", arkitPlaneMLKey, prefs)
+	}
+
+	// Damaged or non-dictionary file is left untouched and returns a malformed error.
+	for _, bad := range [][]byte{
+		[]byte("not a plist"),
+		[]byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><array/></plist>`),
+	} {
+		if err := os.WriteFile(path, bad, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := seedManagedGlobalPrefs(root, false); !errors.Is(err, errMalformedManagedGlobalPrefs) {
+			t.Fatalf("invalid plist %q: err = %v, want %v", bad, err, errMalformedManagedGlobalPrefs)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != string(bad) {
+			t.Fatalf("invalid plist %q was modified: %q (%v)", bad, got, err)
+		}
+	}
+
+	// fwprep job refreshes existing iOS roots at boot.
+	jobRoot := t.TempDir()
+	if err := jobCmd([]string{"-root", jobRoot}); err != nil {
+		t.Fatalf("jobCmd: %v", err)
+	}
+	jobPrefs := readDict(t, filepath.Join(jobRoot, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist"))
+	if jobPrefs[deepFramebufferKey] != false || jobPrefs[arkitPlaneMLKey] != false {
+		t.Fatalf("jobCmd managed global prefs = %#v", jobPrefs)
+	}
+}
+
+func TestPrepareDataMalformedManagedGlobalPrefs(t *testing.T) {
+	setupRoot := func(t *testing.T) (string, string) {
+		t.Helper()
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		disks := filepath.Join(base, "disks")
+		if err := os.MkdirAll(disks, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(disks, "disk0s1"), []byte{1}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sysVer := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+		if err := os.MkdirAll(filepath.Dir(sysVer), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(sysVer, map[string]any{"ProductBuildVersion": "24B156"}); err != nil {
+			t.Fatal(err)
+		}
+		managed := filepath.Join(root, "private/var/Managed Preferences/mobile")
+		if err := os.MkdirAll(managed, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return root, filepath.Join(managed, ".GlobalPreferences.plist")
+	}
+
+	// Malformed or non-dictionary managed preferences must be preserved and must not stop
+	// prepareData from completing the rest of a scripted boot.
+	for _, bad := range [][]byte{
+		[]byte("not a plist"),
+		[]byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><array/></plist>`),
+	} {
+		root, path := setupRoot(t)
+		if err := os.WriteFile(path, bad, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepareData(root, "", false, "no"); err != nil {
+			t.Fatalf("prepareData failed on malformed prefs %q: %v", bad, err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != string(bad) {
+			t.Fatalf("malformed prefs %q were modified: %q (%v)", bad, got, err)
+		}
+		for _, want := range []string{
+			"private/var/mobile/Library/Preferences/com.apple.migration.plist",
+			"private/var/db/com.apple.xpc.launchd/disabled.plist",
+		} {
+			if _, err := os.Stat(filepath.Join(root, want)); err != nil {
+				t.Fatalf("prepareData did not create %s: %v", want, err)
+			}
+		}
+	}
+
+	// Real filesystem errors on the preferences path must still fail prepareData.
+	root, path := setupRoot(t)
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareData(root, "", false, "no"); err == nil {
+		t.Fatal("prepareData succeeded when .GlobalPreferences.plist is a directory")
+	} else if errors.Is(err, errMalformedManagedGlobalPrefs) {
+		t.Fatalf("I/O error was misclassified as malformed: %v", err)
+	}
+}
+
+func TestRecordingCodec(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		existing map[string]any
+		want     bool
+	}{
+		{"fresh", nil, false},
+		{"upgrade", map[string]any{"other": map[string]any{"Enabled": true}}, false},
+		{"explicit", map[string]any{"recordingHEVC": map[string]any{"Enabled": true}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, replayKitFlags)
+			if tc.existing != nil {
+				if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := writePlist(path, tc.existing); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := jobCmd([]string{"-root", root}); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var flags map[string]map[string]any
+			if _, err := plist.Unmarshal(data, &flags); err != nil {
+				t.Fatal(err)
+			}
+			if flags["recordingHEVC"]["Enabled"] != tc.want || tc.existing["other"] != nil && flags["other"]["Enabled"] != true {
+				t.Fatalf("flags %v", flags)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := seedRecordingCodec(root); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.Stat(path)
+			if err != nil || !os.SameFile(before, after) {
+				t.Fatalf("rewrote flags: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecordingCodecKeepsInvalidOverride(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, replayKitFlags)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{"broken", "<plist></plist>", "<plist><array/></plist>"} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := seedRecordingCodec(root); err == nil {
+			t.Errorf("accepted invalid override %q", raw)
+		}
+		if b, err := os.ReadFile(path); err != nil || string(b) != raw {
+			t.Errorf("changed override %q: %q %v", raw, b, err)
+		}
+	}
+}
+
+func TestRecordingCodecKeepsGuestMetadata(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, replayKitFlags)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("<plist><dict/></plist>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]byte{"user.idroid.mode": binary.LittleEndian.AppendUint16(nil, 0444),
+		"user.idroid.owner": binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(nil, 501), 501)}
+	for key, value := range want {
+		if err := unix.Setxattr(path, key, value, 0); err != nil {
+			if err == unix.ENOTSUP || err == unix.EOPNOTSUPP || err == unix.ENOSYS {
+				t.Skip(err)
+			}
+			t.Fatal(err)
+		}
+	}
+	if err := seedRecordingCodec(root); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got := readGuestMetaXattrs(int(f.Fd()))
+	for key, value := range want {
+		if !bytes.Equal(got[key], value) {
+			t.Errorf("%s: got %x want %x", key, got[key], value)
+		}
+	}
+	if st, err := f.Stat(); err != nil || st.Mode().Perm() != 0600 {
+		t.Errorf("host mode changed: %v, %v", st, err)
 	}
 }

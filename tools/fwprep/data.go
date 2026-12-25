@@ -91,6 +91,17 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 			return err
 		}
 	}
+	if isTV(root) {
+		if _, err := os.Stat(filepath.Join(root, "System/Library/CoreServices/BreadBoard.app")); os.IsNotExist(err) {
+			// A new TV button goes Home. Preserve any subsequent choice in Settings.
+			if err := writePlistIfMissing(filepath.Join(v, "mobile/Library/Preferences/com.apple.PineBoardServices.plist"),
+				map[string]any{"WatchListButtonEnabled": false}); err != nil {
+				return err
+			}
+		}
+	} else if !isWatch(root) {
+		seedScreenRecording(root)
+	}
 	// No lock screen: the phone is a window on an Android device, which has its own. With
 	// SpringBoard's SBDontLockEver the boot ends at the Home Screen, the screen stays on (no
 	// auto-lock) and the side button does not lock. Set as a managed preference of the user
@@ -111,15 +122,11 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 	} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, islandFill == "yes" && !isWatch(root)); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 	}
-	// An 8-bit framebuffer (BGRA). The firmware's display has extended colour
-	// (HasExtendedColorDisplay), so without this Core Animation composites into a deep one,
-	// RGB10A8_2P_XR10 with its alpha in a plane of its own ('b3a8'; CADeviceUseCIF10): its
-	// pipelines read that plane in place (luma_boost_lph, fixed_frag_lph_c), which a GPU
-	// without VK_EXT_attachment_feedback_loop_layout cannot, and the display shows its 10-bit
-	// words as 8-bit ones. Also written by the app at every boot (GuestFiles.java), for a
-	// Data volume made before.
-	if err := writePlist(filepath.Join(managed, ".GlobalPreferences.plist"), map[string]any{"CAEnableDeepFramebuffer": false}); err != nil {
-		return err
+	if err := seedManagedGlobalPrefs(root, isWatch(root)); err != nil {
+		if !errors.Is(err, errMalformedManagedGlobalPrefs) {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "fwprep: keeping damaged managed global preferences: %v\n", err)
 	}
 	if err := stageSystemApps(root); err != nil {
 		if !errors.Is(err, errLaunchIndex) {
@@ -137,6 +144,60 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 		return err
 	}
 	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root))
+}
+
+const (
+	deepFramebufferKey = "CAEnableDeepFramebuffer"
+	arkitPlaneMLKey    = "com.apple.arkit.planeEstimation.mlOnANEDevices"
+)
+
+var errMalformedManagedGlobalPrefs = errors.New("malformed managed global preferences")
+
+// seedManagedGlobalPrefs writes the managed global preferences a root needs, keeping any
+// values already set in /private/var/Managed Preferences/mobile/.GlobalPreferences.plist:
+//
+//   - CAEnableDeepFramebuffer=false: an 8-bit framebuffer (BGRA). The firmware's display has
+//     extended colour (HasExtendedColorDisplay), so without this Core Animation composites
+//     into a deep one, RGB10A8_2P_XR10 with its alpha in a plane of its own ('b3a8';
+//     CADeviceUseCIF10), whose pipelines read that plane in place and whose 10-bit words the
+//     display shows as 8-bit ones. Also written by the app at every boot (GuestFiles.java)
+//     for a Data volume made before.
+//   - com.apple.arkit.planeEstimation.mlOnANEDevices=false (iPhone/iPad):
+//     -[ARWorldTrackingConfiguration init] defaults ML plane estimation to true even when
+//     HasAppleNeuralEngine is false. With no ANE, ARSISemanticSegmentationTechnique aborts in
+//     _prepareOnce: when SISceneUnderstandingAlgorithm cannot create an ANE Espresso context.
+//     ARKitUserDefaults reads NSGlobalDomain ("Apple Global Domain"), which resolves to this
+//     managed preferences file.
+func seedManagedGlobalPrefs(root string, watch bool) error {
+	path := filepath.Join(root, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist")
+	want := map[string]any{deepFramebufferKey: false}
+	if !watch {
+		want[arkitPlaneMLKey] = false
+	}
+	missing := map[string]any{}
+	if raw, err := os.ReadFile(path); err == nil {
+		var doc any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("%w: %s: %v", errMalformedManagedGlobalPrefs, path, err)
+		}
+		prefs, ok := doc.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%w: %s: not a dictionary", errMalformedManagedGlobalPrefs, path)
+		}
+		for k, v := range want {
+			if _, ok := prefs[k]; !ok {
+				missing[k] = v
+			}
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	} else {
+		missing = want
+	}
+	return mergePlist(path, missing)
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard
@@ -759,7 +820,11 @@ func dataCmd(args []string) error {
 	}
 	if b, err := os.ReadFile(filepath.Join(*root, "System/Library/CoreServices/SystemVersion.plist")); err == nil &&
 		bytes.Contains(b, []byte("macOS")) {
-		return prepareMacOSData(*root)
+		if err := prepareMacOSData(*root); err != nil {
+			return err
+		}
+		clearSetAside(*root)
+		return nil
 	}
 	if *ikernel == "" {
 		usage()
@@ -769,4 +834,90 @@ func dataCmd(args []string) error {
 	}
 	clearSetAside(*root)
 	return nil
+}
+
+// ReplayKit otherwise asks for HEVC at the first sample, which the guest
+// cannot encode (AVFoundation -11834). Its SDR H.264 writer is available.
+// Keep explicit choices, and never make a bad override prevent a boot.
+func seedScreenRecording(root string) {
+	if err := seedRecordingCodec(root); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot set the screen recording codec: %v\n", err)
+	}
+}
+
+const replayKitFlags = "private/var/preferences/FeatureFlags/Domain/ReplayKit.plist"
+
+func seedRecordingCodec(root string) error {
+	guest, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer guest.Close()
+	flags := map[string]any{}
+	mode := os.FileMode(0644)
+	var meta map[string][]byte
+	info, err := guest.Lstat(replayKitFlags)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("unexpected file type at %s", replayKitFlags)
+		}
+		mode = info.Mode().Perm()
+		src, err := guest.OpenFile(replayKitFlags, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+		if err != nil {
+			return err
+		}
+		b, err := io.ReadAll(src)
+		meta = readGuestMetaXattrs(int(src.Fd()))
+		src.Close()
+		if err != nil {
+			return err
+		}
+		var doc any
+		if _, err := plist.Unmarshal(b, &doc); err != nil {
+			return err
+		}
+		var ok bool
+		flags, ok = doc.(map[string]any)
+		if !ok || flags == nil {
+			return fmt.Errorf("%s: expected a dictionary", replayKitFlags)
+		}
+		if _, ok := flags["recordingHEVC"]; ok {
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	flags["recordingHEVC"] = map[string]any{"Enabled": false}
+	b, err := plist.Marshal(flags, plist.XMLFormat)
+	if err != nil {
+		return err
+	}
+	if err := guest.MkdirAll(filepath.Dir(replayKitFlags), 0755); err != nil {
+		return err
+	}
+	id, err := randomUUID()
+	if err != nil {
+		return err
+	}
+	tmp := replayKitFlags + "." + id
+	f, err := guest.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	defer guest.Remove(tmp)
+	if err := f.Chmod(mode); err != nil {
+		f.Close()
+		return err
+	}
+	for name, value := range meta {
+		if err := unix.Fsetxattr(int(f.Fd()), name, value, 0); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	_, writeErr := f.Write(b)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return guest.Rename(tmp, replayKitFlags)
 }

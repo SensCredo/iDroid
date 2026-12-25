@@ -10,9 +10,11 @@
 #include <pthread.h>
 #include <semaphore.h>
 #include <cerrno>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstdarg>
@@ -52,7 +54,8 @@ static void* gated_ticket_helper(void*) {
 
 namespace idroid {
 // signals.cpp's: no thread here is being ended by thread_terminate.
-bool thread_ending() { return false; }
+static thread_local bool ending;
+bool thread_ending() { return ending; }
 static void (*g_sig_hook)(ThreadHost*) = nullptr;
 bool guest_signal_has_pending(ThreadHost* th) {
   const bool pending = th && (__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) != 0);
@@ -80,6 +83,13 @@ void logf(const char* fmt, ...) {
 }
 
 // What kernel/ipc.cpp uses from the rest of ikernel; this test links it with shm.cpp only.
+int g_guest_write_fail_after = -1;
+extern "C" int idroid_guest_write(void* dst, const void* src, size_t n) {
+  if (g_guest_write_fail_after == 0) return -1;
+  if (g_guest_write_fail_after > 0) --g_guest_write_fail_after;
+  memcpy(dst, src, n);
+  return 0;
+}
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
   if (gate_next_helper) {
     gate_next_helper = false;
@@ -97,15 +107,18 @@ namespace memobj {
 void note_region(uint64_t, uint64_t) {}
 }  // namespace memobj
 namespace vm {
+int g_test_maps = 0, g_test_deallocs = 0;
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
   void* p = calloc(1, size ? size : 1);
   if (!p) return 12;  // ENOMEM
   *addr = reinterpret_cast<uint64_t>(p);
+  ++g_test_maps;
   return 0;
 }
 int deallocate(uint64_t addr, uint64_t size) {
   (void)size;
   free(reinterpret_cast<void*>(addr));
+  ++g_test_deallocs;
   return 0;
 }
 }  // namespace vm
@@ -133,7 +146,8 @@ void collect() {}
 void port_gone(uint64_t) {}
 }
 namespace iosurface {
-void port_gone(uint32_t) {}
+int port_gone_calls = 0;
+void port_gone(uint32_t) { ++port_gone_calls; }
 }
 namespace mig {
 constexpr uint32_t kTestRequest = 0x7373;
@@ -172,6 +186,63 @@ struct Received {
   uint64_t address;
 };
 
+static uint8_t* guest_arena(size_t need) {
+  static uint8_t* base = nullptr;
+  static size_t used = 0;
+  static constexpr size_t kCap = 1024 * 1024;
+  if (!base) {
+    const uint64_t hints[] = {vm::kGuestLo, 0x200000000ull, 0x300000000ull, 0x400000000ull};
+    for (uint64_t hint : hints) {
+      void* p = mmap(reinterpret_cast<void*>(hint), kCap, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (p == MAP_FAILED) continue;
+      if (vm::range_in_guest(reinterpret_cast<uint64_t>(p), kCap)) {
+        base = static_cast<uint8_t*>(p);
+        break;
+      }
+      munmap(p, kCap);
+    }
+  }
+  if (!base || need > kCap) return nullptr;
+  size_t off = (used + 15) & ~size_t{15};
+  if (off + need > kCap) {
+    used = 0;
+    off = 0;
+  }
+  used = off + need;
+  return base + off;
+}
+
+static uint64_t guest_copy(const void* src, size_t n) {
+  uint8_t* p = guest_arena(n ? n : 1);
+  if (!p) return 0;
+  if (n) memcpy(p, src, n);
+  return reinterpret_cast<uint64_t>(p);
+}
+
+static int guest_port_get_attributes(uint32_t name, int32_t flavor, int32_t* info, uint32_t* count) {
+  uint32_t cnt = *count;
+  uint8_t* g = guest_arena(sizeof(uint32_t) + 16 + static_cast<size_t>(cnt) * 4);
+  if (!g) return 1;
+  auto* gcnt = reinterpret_cast<uint32_t*>(g);
+  auto* ginfo = reinterpret_cast<int32_t*>(g + 16);
+  *gcnt = cnt;
+  if (cnt) memcpy(ginfo, info, static_cast<size_t>(cnt) * 4);
+  int r = ipc::port_get_attributes(name, flavor, reinterpret_cast<uint64_t>(ginfo),
+                                   reinterpret_cast<uint64_t>(gcnt));
+  if (r == 0) {
+    *count = *gcnt;
+    if (*gcnt && *gcnt <= cnt) memcpy(info, ginfo, static_cast<size_t>(*gcnt) * 4);
+  }
+  return r;
+}
+
+static uint32_t guest_port_construct(const void* opts, size_t opts_len, uint64_t context,
+                                     int* kr_out = nullptr) {
+  uint64_t gopts = opts ? guest_copy(opts, opts_len) : 0;
+  return ipc::port_construct(gopts, context, kr_out);
+}
+
 // Sends one complex message with an OOL memory descriptor (copy option `copy`, the
 // sender keeps the memory) to `port`, receives it, and reports the descriptor as the
 // receiver sees it.
@@ -182,7 +253,7 @@ static Received roundtrip(uint32_t port, uint32_t copy, uint32_t payload_size) {
   uint8_t msg[24 + 4 + 16 + 8] = {};
   uint32_t bits = 0x80000000u | 20;  // MACH_MSGH_BITS_COMPLEX, remote MAKE_SEND
   uint32_t size = sizeof msg, remote = port, local = 0, id = 0x4242, ndesc = 1;
-  uint64_t address = reinterpret_cast<uint64_t>(payload);
+  uint64_t address = guest_copy(payload, payload_size);
   memcpy(msg, &bits, 4);
   memcpy(msg + 4, &size, 4);
   memcpy(msg + 8, &remote, 4);
@@ -428,19 +499,82 @@ static void descriptor_validation(uint32_t port) {
   put_desc(m + 28, 1, 8, 2, 0x1000);
   check(send_raw(m, 28 + 16, port, true) == kType, "an out-of-line copy option of 2: invalid type");
 
+  // The per-message port limit (16383) also counts port descriptors written one by one, and a list
+  // over it is refused at the descriptor that crosses it, whatever follows.
+  {
+    constexpr uint32_t kMaxPorts = 16383;
+    uint32_t zero_name[1] = {0};
+    std::vector<uint8_t> big(28 + 12 * (kMaxPorts + 2) + 16, 0);
+    auto build = [&](uint32_t inline_ports, bool with_array) {
+      std::fill(big.begin(), big.end(), 0);
+      const uint32_t ndesc = inline_ports + (with_array ? 1 : 0);
+      memcpy(big.data() + 24, &ndesc, 4);
+      for (uint32_t i = 0; i < inline_ports; ++i) put_desc(big.data() + 28 + 12 * i, 0, 0, 20);
+      if (with_array)
+        put_desc(big.data() + 28 + 12 * inline_ports, 2, 1, 20, guest_copy(zero_name, sizeof zero_name));
+      return 28 + 12 * inline_ports + (with_array ? 16u : 0u);
+    };
+    auto drain_big = [&](uint32_t size, uint32_t inline_ports, bool with_array) {
+      std::vector<uint8_t> rcv(size + 68 + 64, 0);
+      trap::Ctx ctx{};
+      ipc::MsgArgs b{};
+      b.options = 2 | 0x100;
+      b.buf = reinterpret_cast<uint64_t>(rcv.data());
+      b.rcv_size = static_cast<uint32_t>(rcv.size());
+      b.rcv_name = port;
+      const bool received = ipc::mach_msg(ctx, b) == 0;
+      check(received, "a long descriptor list is received");
+      uint32_t ndesc = 0;
+      memcpy(&ndesc, rcv.data() + 24, 4);
+      const bool all = ndesc == inline_ports + (with_array ? 1 : 0);
+      check(all, "...with every descriptor");
+      check(inline_ports > 0 && rcv[28 + 11] == 0 && rcv[28 + 12 * (inline_ports - 1) + 11] == 0,
+            "...the inline ones port descriptors, first and last");
+      if (!with_array) return;
+      const uint8_t* d = rcv.data() + 28 + 12 * inline_ports;
+      const bool last = d[11] == 2;
+      check(last, "...and the array of one still last");
+      // Without the array in the message, d is not a descriptor: do not read or free through it.
+      if (!received || !all || !last) return;
+      uint64_t addr;
+      uint32_t count;
+      memcpy(&addr, d, 8);
+      memcpy(&count, d + 12, 4);
+      check(count == 1 && addr && reinterpret_cast<const uint32_t*>(addr)[0] == 0, "...holding its one null name");
+      if (addr) vm::deallocate(addr, count * 4ull);
+    };
+    uint32_t size = build(kMaxPorts + 1, false);
+    check(send_raw(big.data(), size, port, true) == kLarge, "16384 port descriptors: too large");
+    size = build(kMaxPorts, true);
+    check(send_raw(big.data(), size, port, true) == kLarge, "16383 port descriptors and an array of one: too large");
+    size = build(kMaxPorts, false);
+    check(send_raw(big.data(), size, port, true) == 0, "16383 port descriptors: sent");
+    drain_big(size, kMaxPorts, false);
+    size = build(kMaxPorts - 1, true);
+    check(send_raw(big.data(), size, port, true) == 0, "16382 port descriptors and an array of one: sent");
+    drain_big(size, kMaxPorts - 1, true);
+  }
+
   // A bogus name in an out-of-line port array: refused, rather than sent as if it held.
   uint32_t names[2] = {port, 0x7777};
   fresh(1);
-  put_desc(m + 28, 2, 2, 20, reinterpret_cast<uint64_t>(names));
+  put_desc(m + 28, 2, 2, 20, guest_copy(names, sizeof names));
   check(send_raw(m, 28 + 16, port, true) == kRight, "a bogus name in an out-of-line port array: invalid right");
   uint32_t good[2] = {port, 0};
   fresh(1);
-  put_desc(m + 28, 2, 2, 20, reinterpret_cast<uint64_t>(good));
+  put_desc(m + 28, 2, 2, 20, guest_copy(good, sizeof good));
   m[28 + 9] = 2;
   check(send_raw(m, 28 + 16, port, true) == kType, "invalid copy option on a valid port array");
   m[28 + 9] = 1;
   check(send_raw(m, 28 + 16, port, true) == 0, "a good name and a null name in the array: sent");
   drain(port);
+  // Out-of-range guest pointers in OOL descriptors and port calls are rejected.
+  fresh(1);
+  put_desc(m + 28, 1, 8, 0, 0x1000);
+  check(send_raw(m, 28 + 16, port, true) == 0x1000000c, "out-of-range OOL memory rejected");
+  fresh(1);
+  put_desc(m + 28, 2, 1, 20, 0x1000);
+  check(send_raw(m, 28 + 16, port, true) == 0x1000000c, "out-of-range OOL port array rejected");
   // A guarded port descriptor whose name is no right.
   fresh(1);
   put_desc(m + 28, 4, 0x7777, 16);
@@ -452,8 +586,7 @@ static void descriptor_validation(uint32_t port) {
   auto status = [](uint32_t p, int32_t st[10]) {
     uint32_t cnt = 10;
     memset(st, 0, 10 * sizeof(int32_t));
-    return ipc::port_get_attributes(p, 2 /*MACH_PORT_RECEIVE_STATUS*/, reinterpret_cast<uint64_t>(st),
-                                    reinterpret_cast<uint64_t>(&cnt)) == 0 && cnt == 10;
+    return guest_port_get_attributes(p, 2 /*MACH_PORT_RECEIVE_STATUS*/, st, &cnt) == 0 && cnt == 10;
   };
   uint32_t tsz = 0, inuse0 = 0, inuse1 = 0;
   const int self = ipc::current_task();
@@ -476,7 +609,7 @@ static void descriptor_validation(uint32_t port) {
   // (b) The same with an out-of-line port array: MAKE_SEND for q, then a bogus name.
   uint32_t arr[2] = {q, 0x7777};
   fresh(1);
-  put_desc(m + 28, 2, 2, 20, reinterpret_cast<uint64_t>(arr));
+  put_desc(m + 28, 2, 2, 20, guest_copy(arr, sizeof arr));
   check(send_raw(m, 28 + 16, port, true) == kRight, "an array of a good name then a bogus one: invalid right");
   check(status(q, q1) && q1[6] == 0 && q1[2] == q0[2] + 2,
         "the send right made for the array's first name was released (made once more, none held)");
@@ -510,6 +643,193 @@ static void descriptor_validation(uint32_t port) {
   check(ipc::port_destroy(self, q) == 0, "the test port is destroyed");
   check(ipc::port_space_basic_info(self, tsz, inuse1) && inuse1 == inuse0,
         "the sender's port space holds what it did before the failing sends");
+}
+
+// A receive whose copyout fails must return MACH_RCV_INVALID_DATA, take back the rights
+// prepare_copyout_msg inserted and free any out-of-line mapping it created.
+static void receive_copyout_failure() {
+  const int self = ipc::current_task();
+  uint32_t tsz = 0, inuse_start = 0, inuse_now = 0;
+  check(ipc::port_space_basic_info(self, tsz, inuse_start), "copyout fault: baseline names");
+  uint32_t dest = ipc::port_allocate(1), reply = ipc::port_allocate(1);
+  check(dest && reply, "copyout fault: ports");
+
+  // (a) The header write fails. The send-once reply right inserted for the message must be
+  // removed from the name space and its port told MACH_NOTIFY_SEND_ONCE.
+  uint8_t msg[24] = {};
+  uint32_t bits = 20 | (21 << 8), sz = sizeof msg, id = 0x8181;
+  memcpy(msg, &bits, 4);
+  memcpy(msg + 4, &sz, 4);
+  memcpy(msg + 8, &dest, 4);
+  memcpy(msg + 12, &reply, 4);
+  memcpy(msg + 20, &id, 4);
+  {
+    trap::Ctx ctx{};
+    ipc::MsgArgs a{};
+    a.options = 1;
+    a.bits = bits;
+    a.send_size = sz;
+    a.remote = dest;
+    a.local = reply;
+    a.id = id;
+    a.buf = reinterpret_cast<uint64_t>(msg);
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS, "copyout fault: send with send-once reply");
+  }
+  uint8_t rcv[256] = {};
+  uint32_t got = 0, bytes = 0;
+  g_guest_write_fail_after = 0;
+  uint64_t r = ipc::receive_into(dest, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &got);
+  g_guest_write_fail_after = -1;
+  check(r == ipc::MACH_RCV_INVALID_DATA, "copyout fault: header write failure is MACH_RCV_INVALID_DATA");
+  check(ipc::port_space_basic_info(self, tsz, inuse_now) && inuse_now == inuse_start + 2,
+        "copyout fault: the undelivered reply name is gone");
+  check(!ipc::peek(dest, &bytes), "copyout fault: the undelivered message is gone");
+  check(ipc::receive_into(reply, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &got) == 0,
+        "copyout fault: the reply port is notified");
+  uint32_t nid = 0;
+  memcpy(&nid, rcv + 20, 4);
+  check(nid == 71 /*MACH_NOTIFY_SEND_ONCE*/, "copyout fault: send-once notification is 71");
+
+  // (b) A descriptor write fails after an earlier port descriptor merged a send right into a
+  // name we already held and an OOL descriptor was mapped. Both are undone.
+  uint32_t q = ipc::port_allocate(1);
+  uint8_t payload[64];
+  for (uint32_t i = 0; i < sizeof payload; ++i) payload[i] = static_cast<uint8_t>(i + 3);
+  uint8_t m[24 + 4 + 12 + 16] = {};
+  uint32_t msz = sizeof m, mid = 0x8282, ndesc = 2;
+  memcpy(m + 20, &mid, 4);
+  memcpy(m + 24, &ndesc, 4);
+  put_desc(m + 28, 0, q, 20);  // MAKE_SEND on q: merges into q's receive name
+  put_desc(m + 40, 1, sizeof payload, 0, guest_copy(payload, sizeof payload));
+  auto status = [](uint32_t p, int32_t st[10]) {
+    uint32_t cnt = 10;
+    memset(st, 0, 10 * sizeof(int32_t));
+    return guest_port_get_attributes(p, 2, st, &cnt) == 0 && cnt == 10;
+  };
+  int32_t q0[10], q1[10];
+  check(q && status(q, q0) && q0[6] == 0, "copyout fault: q has no send right");
+  check(send_raw(m, msz, dest, true) == ipc::MACH_MSG_SUCCESS, "copyout fault: send two descriptors");
+  int maps0 = vm::g_test_maps, deallocs0 = vm::g_test_deallocs;
+  g_guest_write_fail_after = 3;  // header, count, first descriptor succeed; second fails
+  r = ipc::receive_into(dest, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &got);
+  g_guest_write_fail_after = -1;
+  check(r == ipc::MACH_RCV_INVALID_DATA, "copyout fault: descriptor write failure is MACH_RCV_INVALID_DATA");
+  check(status(q, q1) && q1[6] == q0[6], "copyout fault: q's merged send right is released");
+  uint32_t srefs = 99, rrefs = 0;
+  check(ipc::port_get_refs(self, q, 0, &srefs) == 0 && srefs == 0,
+        "copyout fault: q holds no send reference");
+  check(ipc::port_get_refs(self, q, 1, &rrefs) == 0 && rrefs == 1,
+        "copyout fault: q still holds its receive right");
+  check(vm::g_test_maps == maps0 + 1, "copyout fault: the OOL descriptor was mapped");
+  check(vm::g_test_deallocs == deallocs0 + 1, "copyout fault: the undelivered OOL mapping is freed");
+  check(ipc::port_space_basic_info(self, tsz, inuse_now) && inuse_now == inuse_start + 3,
+        "copyout fault: no namespace name leaked");
+  check(!ipc::peek(dest, &bytes), "copyout fault: descriptor message is gone");
+
+  // (c) MAKE_SEND followed by MOVE_RECEIVE of one port merges both into one receiver name.
+  // Rolling back must remove the send right before destroying the receive right, or the
+  // merged send reference becomes an undisclosed dead name.
+  {
+    uint32_t p = ipc::port_allocate(1);
+    uint8_t m[24 + 4 + 12 + 12] = {};
+    uint32_t msz = sizeof m, mid = 0x8383, ndesc = 2;
+    memcpy(m + 20, &mid, 4);
+    memcpy(m + 24, &ndesc, 4);
+    put_desc(m + 28, 0, p, 20);  // MAKE_SEND
+    put_desc(m + 40, 0, p, 16);  // MOVE_RECEIVE
+    check(p && send_raw(m, msz, dest, true) == ipc::MACH_MSG_SUCCESS,
+          "copyout fault: send MAKE_SEND then MOVE_RECEIVE");
+    uint32_t before = 0;
+    check(ipc::port_space_basic_info(self, tsz, before) && before == inuse_start + 3,
+          "copyout fault: the moved receive name left the sender");
+    g_guest_write_fail_after = 0;
+    r = ipc::receive_into(dest, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &got);
+    g_guest_write_fail_after = -1;
+    check(r == ipc::MACH_RCV_INVALID_DATA, "copyout fault: merged-right receive fails cleanly");
+    check(ipc::port_space_basic_info(self, tsz, inuse_now) && inuse_now == before,
+          "copyout fault: the merged send+receive name is not left behind");
+    check(!ipc::peek(dest, &bytes), "copyout fault: the merged-right message is gone");
+  }
+  {
+    // Same, but the receiver already holds a send right to the port: rollback keeps that
+    // reference (as a dead name once the undelivered receive right destroys the port).
+    uint32_t p2 = ipc::port_allocate(1);
+    check(p2 && ipc::port_insert_right(p2, p2, 20) == 0, "copyout fault: pre-existing send right");
+    uint8_t m[24 + 4 + 12 + 12] = {};
+    uint32_t msz = sizeof m, mid = 0x8384, ndesc = 2;
+    memcpy(m + 20, &mid, 4);
+    memcpy(m + 24, &ndesc, 4);
+    put_desc(m + 28, 0, p2, 20);
+    put_desc(m + 40, 0, p2, 16);
+    check(send_raw(m, msz, dest, true) == ipc::MACH_MSG_SUCCESS,
+          "copyout fault: send merged rights for a held port");
+    uint32_t before = 0;
+    check(ipc::port_space_basic_info(self, tsz, before), "copyout fault: namespace before receive");
+    g_guest_write_fail_after = 0;
+    r = ipc::receive_into(dest, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &got);
+    g_guest_write_fail_after = -1;
+    check(r == ipc::MACH_RCV_INVALID_DATA, "copyout fault: held-port merged receive fails cleanly");
+    check(ipc::port_space_basic_info(self, tsz, inuse_now) && inuse_now == before,
+          "copyout fault: namespace size preserved with a held port");
+    uint32_t dead_refs = 0;
+    check(ipc::port_get_refs(self, p2, 4 /*DEAD_NAME*/, &dead_refs) == 0 && dead_refs == 1,
+          "copyout fault: only the receiver's own send reference remains");
+    check(ipc::port_deallocate(p2) == 0, "copyout fault: release the preserved dead name");
+  }
+
+  // (d) The auxiliary vector buffer fails after the primary receive: its send-once reply
+  // right and OOL mapping are rolled back as well.
+  {
+    uint8_t payload[64];
+    for (uint32_t i = 0; i < sizeof payload; ++i) payload[i] = static_cast<uint8_t>(i + 5);
+    uint8_t m[24 + 4 + 16] = {};
+    uint32_t bits = 0x80000000u | 20 | (21 << 8), msz = sizeof m, id2 = 0x8484, ndesc = 1;
+    memcpy(m, &bits, 4);
+    memcpy(m + 4, &msz, 4);
+    memcpy(m + 8, &dest, 4);
+    memcpy(m + 12, &reply, 4);
+    memcpy(m + 20, &id2, 4);
+    memcpy(m + 24, &ndesc, 4);
+    put_desc(m + 28, 1, sizeof payload, 0, guest_copy(payload, sizeof payload));
+    trap::Ctx ctx{};
+    ipc::MsgArgs a{};
+    a.options = 1;
+    a.bits = bits;
+    a.send_size = msz;
+    a.remote = dest;
+    a.local = reply;
+    a.id = id2;
+    a.buf = reinterpret_cast<uint64_t>(m);
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_MSG_SUCCESS,
+          "copyout fault: send with send-once reply and OOL descriptor");
+    int maps0 = vm::g_test_maps, deallocs0 = vm::g_test_deallocs;
+    ipc::MsgArgs b{};
+    b.options = 2;
+    b.buf = reinterpret_cast<uint64_t>(rcv);
+    b.rcv_size = sizeof rcv;
+    b.rcv_name = dest;
+    b.aux = 0x1000;  // any guest address; the injected write failure is what fails
+    g_guest_write_fail_after = 4;  // header, count, descriptor, trailer succeed; aux fails
+    r = ipc::mach_msg(ctx, b);
+    g_guest_write_fail_after = -1;
+    check(r == ipc::MACH_RCV_INVALID_DATA, "copyout fault: aux write failure is MACH_RCV_INVALID_DATA");
+    check(vm::g_test_maps == maps0 + 1 && vm::g_test_deallocs == deallocs0 + 1,
+          "copyout fault: the OOL mapping is freed on aux failure");
+    check(ipc::port_space_basic_info(self, tsz, inuse_now) && inuse_now == inuse_start + 3,
+          "copyout fault: no reply name leaked on aux failure");
+    check(!ipc::peek(dest, &bytes), "copyout fault: the aux-failed message is gone");
+    check(ipc::receive_into(reply, 2, reinterpret_cast<uint64_t>(rcv), sizeof rcv, &got) == 0,
+          "copyout fault: the reply port is notified on aux failure");
+    uint32_t nid2 = 0;
+    memcpy(&nid2, rcv + 20, 4);
+    check(nid2 == 71 /*MACH_NOTIFY_SEND_ONCE*/, "copyout fault: aux-failure notification is 71");
+  }
+
+  check(ipc::port_destroy(self, q) == 0 && ipc::port_destroy(self, dest) == 0 &&
+            ipc::port_destroy(self, reply) == 0,
+        "copyout fault: test ports destroyed");
+  check(ipc::port_space_basic_info(self, tsz, inuse_now) && inuse_now == inuse_start,
+        "copyout fault: namespace restored");
 }
 
 // Sends an empty message to `port` (a receive right here: MAKE_SEND).
@@ -771,8 +1091,7 @@ static void bootstrap_slot_lifecycle() {
     auto has_send = [](uint32_t port) {
       int32_t st[10]{};
       uint32_t count = 10;
-      return !ipc::port_get_attributes(port, 2, reinterpret_cast<uint64_t>(st),
-                                       reinterpret_cast<uint64_t>(&count)) && st[6];
+      return !guest_port_get_attributes(port, 2, st, &count) && st[6];
     };
     check(!ipc::special_port_set(parent, bootstrap, fresh) && has_send(fresh),
           "explicit bootstrap replacement holds a send right");
@@ -788,8 +1107,11 @@ static void bootstrap_slot_lifecycle() {
 static void sender_test(uint32_t port) {
   const auto saved = proc::g_cred;
   proc::g_cred = {41, 42, 0, 51, 52, 0};
-  const int32_t kernel_token[8] = {-1, 0, 0, 0, 0, 0, 100000, 1};
+  // XNU's KERNEL_AUDIT_TOKEN and KERNEL_SECURITY_TOKEN for the kernel's; the task's
+  // security token is its euid and egid.
+  const int32_t kernel_token[8] = {};
   const int32_t task_token[8] = {71, 42, 52, 41, 51, getpid(), 100011, 1};
+  const int32_t kernel_security[2] = {0, 1}, task_security[2] = {42, 52};
   for (int n = 0; n < 4; ++n) {
     const bool task = n & 1;
     const uint32_t size = n < 2 ? 24 : 32;
@@ -816,9 +1138,21 @@ static void sender_test(uint32_t port) {
     check(!result && got == size && out[1] == size && out[3] == port && out[5] == msg[5] &&
           !memcmp(out + 6, msg + 6, size - 24), "sender: header and body");
     check(out[size / 4 + 1] == 52 &&
+          !memcmp(out + size / 4 + 3, task ? task_security : kernel_security, sizeof kernel_security) &&
           !memcmp(out + size / 4 + 5, task ? task_token : kernel_token, sizeof kernel_token),
           task ? "task audit trailer" : "kernel audit trailer");
   }
+  // A notification (no-senders, on a port that has none) is the kernel's too.
+  uint32_t lone = ipc::port_allocate(1), prev = 0;
+  check(ipc::port_request_notification(lone, 70 /*NO_SENDERS*/, 0, port, 21 /*MAKE_SEND_ONCE*/, &prev) == 0 &&
+            prev == 0,
+        "sender: no-senders request");
+  uint32_t out[32] = {}, got = 0;
+  uint64_t result = ipc::receive_into(port, 3ull << 24, reinterpret_cast<uint64_t>(out), sizeof out, &got);
+  check(!result && got == 36 && out[5] == 70 && !memcmp(out + got / 4 + 3, kernel_security, sizeof kernel_security) &&
+            !memcmp(out + got / 4 + 5, kernel_token, sizeof kernel_token),
+        "sender: notification audit trailer");
+  ipc::port_destruct(lone, 0, 0);
   proc::g_cred = saved;
 }
 
@@ -912,8 +1246,13 @@ static void qlimit_and_send_timeout() {
     bad.flags = 0x02;  // MPO_QLIMIT
     bad.qlimit = 1025;
     int kr = 0;
-    uint32_t p = ipc::port_construct(reinterpret_cast<uint64_t>(&bad), 0, &kr);
+    uint32_t p = guest_port_construct(&bad, sizeof bad, 0, &kr);
     check(p == 0 && kr == 18 /*KERN_INVALID_VALUE*/, "port_construct rejects qlimit > 1024");
+  }
+  {
+    int kr = 0;
+    check(ipc::port_construct(0x1000, 0, &kr) == 0 && kr == 1 /*KERN_INVALID_ADDRESS*/,
+          "port_construct rejects out-of-range options pointer");
   }
 
   // Chromium WaitableEvent pattern: MPO_QLIMIT=1, MPO_INSERT_SEND_RIGHT, non-blocking send.
@@ -921,21 +1260,21 @@ static void qlimit_and_send_timeout() {
   opts.flags = 0x02 | 0x10;  // MPO_QLIMIT | MPO_INSERT_SEND_RIGHT
   opts.qlimit = 1;
   int kr = 0;
-  uint32_t p = ipc::port_construct(reinterpret_cast<uint64_t>(&opts), 0x1234, &kr);
+  uint32_t p = guest_port_construct(&opts, sizeof opts, 0x1234, &kr);
   check(p != 0 && kr == 0, "port_construct with MPO_QLIMIT=1");
 
   int32_t limits[1] = {-1};
   uint32_t lcnt = 1;
-  check(ipc::port_get_attributes(p, 1 /*MACH_PORT_LIMITS_INFO*/, reinterpret_cast<uint64_t>(limits),
-                                 reinterpret_cast<uint64_t>(&lcnt)) == 0 &&
+  check(guest_port_get_attributes(p, 1 /*MACH_PORT_LIMITS_INFO*/, limits, &lcnt) == 0 &&
             lcnt == 1 && limits[0] == 1,
         "port_get_attributes(LIMITS_INFO) reports qlimit=1");
   int32_t status[10] = {};
   uint32_t scnt = 10;
-  check(ipc::port_get_attributes(p, 2 /*MACH_PORT_RECEIVE_STATUS*/, reinterpret_cast<uint64_t>(status),
-                                 reinterpret_cast<uint64_t>(&scnt)) == 0 &&
+  check(guest_port_get_attributes(p, 2 /*MACH_PORT_RECEIVE_STATUS*/, status, &scnt) == 0 &&
             scnt == 10 && status[3] == 1,
         "port_get_attributes(RECEIVE_STATUS) reports qlimit=1");
+  check(ipc::port_get_attributes(p, 1, 0x1000, 0x1000) == 1 /*KERN_INVALID_ADDRESS*/,
+        "port_get_attributes rejects out-of-range pointers");
 
   check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_MSG_SUCCESS,
         "qlimit=1: first non-blocking send succeeds");
@@ -1090,8 +1429,7 @@ static void qlimit_and_send_timeout() {
   int32_t ql2 = 2;
   check(ipc::port_set_attributes(p, 1, &ql2, 1) == 0, "port_set_attributes sets qlimit=2");
   lcnt = 1;
-  check(ipc::port_get_attributes(p, 1, reinterpret_cast<uint64_t>(limits),
-                                 reinterpret_cast<uint64_t>(&lcnt)) == 0 &&
+  check(guest_port_get_attributes(p, 1, limits, &lcnt) == 0 &&
             limits[0] == 2,
         "port_get_attributes reflects updated qlimit=2");
   check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_MSG_SUCCESS,
@@ -1614,10 +1952,22 @@ int main(int argc, char** argv) {
   check(stale_notification_ticket(), "a retired ring ticket cannot notify the replacement hook");
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
+  uint32_t ends[2];
+  ipc::eventlink_create(ends);
+  check(!ipc::eventlink_associate(ends[0], ipc::kEventlinkOnWait), "associate eventlink on wait");
+  uint64_t count = 0;
+  idroid::ending = true;
+  check(ipc::eventlink_wait(ends[0], &count, false, -1) == 37, "termination ends an eventlink wait");
+  idroid::ending = false;
+  check(!ipc::eventlink_signal(ends[1]) && !ipc::eventlink_wait(ends[0], &count, false, 0) && count == 1,
+        "terminated waiter releases the eventlink claim");
+  ipc::eventlink_destroy(ends[0]);
+  ipc::port_deallocate(ends[1]);
   blocked_receiver_wakes();
   blocked_receiver_round_trip();
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
   descriptor_validation(port);
+  receive_copyout_failure();
 
   sender_test(port);
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
@@ -2072,7 +2422,7 @@ int main(int argc, char** argv) {
     // 7. Constructed unguarded port with send right inserted.
     {
       uint32_t flags = 0x10u /*MPO_INSERT_SEND_RIGHT*/;
-      uint32_t gp = ipc::port_construct(reinterpret_cast<uint64_t>(&flags), 0);
+      uint32_t gp = guest_port_construct(&flags, sizeof flags, 0);
       check(gp != 0 && ipc::port_destroy(orig, gp) == 0 && ipc::port_type(gp, &type) == 15,
             "port_destroy constructed unguarded port frees receive and send rights");
       check(ipc::port_space_basic_info(orig, tsz, inuse) && inuse == base_inuse,
@@ -2402,7 +2752,7 @@ int main(int argc, char** argv) {
       uint32_t cflags = 0x10u;  // MPO_INSERT_SEND_RIGHT
       kr = -1;
       a_ports[ipc::kMaxTaskRecvPorts - 1] =
-          ipc::port_construct(reinterpret_cast<uint64_t>(&cflags), 0x1234ull, &kr);
+          guest_port_construct(&cflags, sizeof cflags, 0x1234ull, &kr);
       if (!a_ports[ipc::kMaxTaskRecvPorts - 1] || kr != 0) fill_a_ok = false;
       check(fill_a_ok, "non-pid-1 task allocates up to kMaxTaskRecvPorts normal receive ports");
       check(ipc::port_space_basic_info(task_a, tsz, inuse) &&
@@ -2891,9 +3241,7 @@ int main(int argc, char** argv) {
     auto recv_status = [](uint32_t p, int32_t out[10]) -> bool {
       uint32_t cnt = 10;
       memset(out, 0, 10 * sizeof(int32_t));
-      return ipc::port_get_attributes(p, 2 /*MACH_PORT_RECEIVE_STATUS*/,
-                                      reinterpret_cast<uint64_t>(out),
-                                      reinterpret_cast<uint64_t>(&cnt)) == 0 &&
+      return guest_port_get_attributes(p, 2 /*MACH_PORT_RECEIVE_STATUS*/, out, &cnt) == 0 &&
              cnt == 10;
     };
     auto send_msg = [](uint32_t dest, uint32_t remote_disp, uint32_t msgid, uint32_t local = 0,
@@ -3573,8 +3921,8 @@ int main(int argc, char** argv) {
           "xset: the broker extracts the member's receive right");
     int32_t attr[10] = {};
     uint32_t cnt = 10;
-    check(ipc::port_get_attributes(out, 2 /*MACH_PORT_RECEIVE_STATUS*/, reinterpret_cast<uint64_t>(attr),
-                                   reinterpret_cast<uint64_t>(&cnt)) == 0 && attr[0] == 0,
+    check(guest_port_get_attributes(out, 2 /*MACH_PORT_RECEIVE_STATUS*/, attr, &cnt) == 0 &&
+              attr[0] == 0,
           "xset: the extracted port is in no set");
     check(send_empty(out, 0x7171), "xset: a message to the extracted port");
     ipc::become_task(child);
@@ -3780,6 +4128,26 @@ int main(int argc, char** argv) {
     check(kr == 3 /*KERN_NO_SPACE*/ && dead.size() > 60000, "names used up: KERN_NO_SPACE");
     uint32_t again = ipc::port_allocate(1, &kr);
     check(again == 0 && kr == 3, "names used up: a new port is KERN_NO_SPACE too");
+    // A timer, a thread's port and a semaphore need a name here too: each is MACH_PORT_NULL, not the
+    // MACH_PORT_DEAD a caller would take for a name, and none stays allocated without one. The table
+    // holds 65536 ports, so a creation that stranded its port would run it out well within this loop.
+    check(ipc::mk_timer_create() == 0, "names used up: a timer is MACH_PORT_NULL");
+    uint32_t made = 0;
+    for (int i = 0; i < 70000; ++i) {
+      made += ipc::semaphore_create(0) != 0;
+      made += ipc::kobject_port(mig::Kobj::kThread, 0) != 0;
+    }
+    check(made == 0, "names used up: a semaphore and a thread port are MACH_PORT_NULL, none left behind");
+    // A failed creation for any other kind (an IOSurface here) answers MACH_PORT_DEAD, not 0, and the
+    // surface is released exactly once, by the failed insertion itself: the caller is not to release
+    // it again (it would be released twice), so the surface stays usable until its client lets go.
+    {
+      const int before = iosurface::port_gone_calls;
+      bool dead_ok = true;
+      for (int i = 0; i < 10; ++i) dead_ok &= ipc::kobject_port(mig::Kobj::kIoSurface, 7) == 0xffffffffu;
+      check(dead_ok, "names used up: an IOSurface port is MACH_PORT_DEAD, not MACH_PORT_NULL");
+      check(iosurface::port_gone_calls - before == 10, "names used up: one release per failed IOSurface port");
+    }
     uint8_t rcv[512 + 68] = {};
     trap::Ctx ctx{};
     ipc::MsgArgs b{};
@@ -3823,14 +4191,19 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 100 && mine == 6; ++i) ipc::port_allocate(1, &mine);
     check(mine == 6 || mine == 3, "ports used up: asked again and again, the same answer");
     check(ipc::mk_timer_create() == 0, "ports used up: a timer is MACH_PORT_NULL");
-    if (!csets.empty()) {
-      for (int i = 0; i < 10 && !csets.empty(); ++i) {
-        ipc::port_destroy(child, csets.back(), cpid);
-        csets.pop_back();
-      }
-      uint32_t back = 0;
-      check(ipc::port_allocate_task(ctp, 3, &back) == 0 && back != 0, "ports freed: a port again");
+    // Give back ports that are known to be there, from the child if it holds some and from this
+    // task otherwise (this one may have filled the table itself), and the child can have a port again.
+    int freed = 0;
+    for (; freed < 10 && !csets.empty(); ++freed) {
+      ipc::port_destroy(child, csets.back(), cpid);
+      csets.pop_back();
     }
+    for (; freed < 10 && !sets.empty(); ++freed) {
+      ipc::port_destroy(me, sets.back());
+      sets.pop_back();
+    }
+    uint32_t back = 0;
+    check(freed > 0 && ipc::port_allocate_task(ctp, 3, &back) == 0 && back != 0, "ports freed: a port again");
     for (uint32_t n : sets) ipc::port_destroy(me, n);
     ipc::task_destroy(child, cpid);
   }

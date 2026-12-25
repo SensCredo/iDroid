@@ -49,6 +49,8 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 void reset_sync_after_fork();
 bool synthetic_device(const char* host_path);
 bool is_anonymous_pipe(int fd);
+int guest_pipe2(int* fds, int flags);
+void close_exec_pipes();
 
 // NECP result readiness and lifetime (bsd_net.cpp) and effective en0 IPv4 (bsd_if.cpp).
 uint32_t net_ipv4_source();
@@ -75,6 +77,8 @@ void necp_reset(NecpReset how);
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
+// Every string of a string or list-of-strings entitlement, each ending in NUL in out: how many.
+int entitlement_strings(const char* guest_path, const char* key, char* out, size_t cap);
 void codesign_before_fork();
 void codesign_after_fork(bool child);
 
@@ -96,6 +100,8 @@ int replace_guest_slot(int from, int to, int flags);
 // Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /
 // openbyid_np to resolve file-reference URLs and bookmarks across processes.
 void init_ino_cache();
+// Optional Mac volume backed by an existing casefold directory. Set once at boot.
+bool set_casefold_volume(const char* guest);
 // Generate kern.bootsessionuuid once before the first fork so every guest process shares it.
 void init_boot_session_uuid();
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false);
@@ -239,6 +245,10 @@ int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode);
 // POSIX named semaphores (bsd_fs.cpp).
 Sys named_sem_open(const char* name, int oflag, uint32_t value);
 Sys named_sem_unlink(const char* name);
+
+// APFS fsctl/ffsctl handlers and path getattrlist (bsd_fs.cpp).
+bool apfs_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_t options, Sys* out);
+Sys getattrlist_path(const char* guest_path, uint64_t alist, uint64_t buf, size_t size, uint64_t options);
 
 const char* bsd_name(int num);
 const char* mach_name(int num);

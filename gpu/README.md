@@ -102,11 +102,17 @@ after an app restart, as do development boots. The display protocol and Vulkan d
 selection are unchanged.
 Remove both lines and restart the GPU host to return to the relay. No app data reset is needed.
 
+Each app launch of a GPU host uses a fresh abstract socket. The host's readiness line
+and ikernel's `--gpu` argument carry the same name. A setup check also gets its own
+socket. A host left running by a development boot can keep its address without
+blocking the next app boot. This isolates the GPU command channel. The app still
+presents one guest at a time.
+
 Where the package carries bundled Mesa drivers (`scripts/build-gpu.sh driver`: Turnip for the
 Adreno 6xx and 7xx and PanVK for ARM Mali's kbase, with libadrenotools' hooks and
 `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), Settings offers
 **GPU Driver**: Auto, a bundled driver, or the system driver. On a first boot or after the
-package or system changes, Auto tries the device's own driver first; a usable system driver
+package, system or driver mode changes, Auto tries the device's own driver first; a usable system driver
 keeps drawing, and a bundled driver is the fallback. A chosen bundled driver is tried first.
 Turnip is preferred on the SoCs that need it (the Adreno 740's case,
 [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)), and in Auto PanVK is
@@ -114,9 +120,10 @@ considered only on Mali's kbase
 ([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)). The host is started with `--driver`
 on the package's library directory. `files/gpu-driver` keeps which driver the last host took
 a device with (and an optional third line, `adapt` or `small`, when the winning attempt used
-a reduced mode after a capability refusal), tried first at the next boot while the package
-and the system are the same (an update of either tries the device's own driver at the normal
-floor first again). The `driver` part builds Turnip from the pinned Mesa and PanVK from the
+a reduced mode after a capability refusal), tried first at the next boot while the package,
+the system and the selected driver mode are the same (changing any of them ignores the
+remembered winner and restores the selected mode's normal attempt order at the normal floor).
+The `driver` part builds Turnip from the pinned Mesa and PanVK from the
 pinned JimVulkan/mali-panvk tree. It needs Meson, Python's mako, packaging and pyyaml, flex,
 bison, glslangValidator and CMake; PanVK additionally needs Linux, Ninja, pkg-config, clang,
 LLVM, libclc and the SPIR-V LLVM translator of one major version, and SPIRV-Tools 2024.1 or
@@ -126,9 +133,11 @@ built into it); `PANVK=FILE` takes a `libvulkan_panfrost.so` with `PANVK_NOTICES
 `PANVK=none` leaves PanVK out (Turnip and the shim only), for hosts without PanVK's Linux
 toolchain ([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)).
 
-Where the host does not start (no GPU the library takes, a package built without
-`build/gpu`), the device is not supported: the setup guide stops at its GPU step, and a
-system installed by an earlier version is not booted but opens the guide there. Drawn on the
+If the host fails to start, the guide checks the GPU again without a display.
+A successful check lets the user retry the boot. If every driver attempt reports
+missing capabilities the guide reports an unsupported GPU. A timeout, socket error
+or other inconclusive check offers a retry. Missing GPU binaries have their own message.
+Without a working GPU, the guide stops at this step unless CPU rendering is chosen. Drawn on the
 CPU iOS is slow, and where a device got that without asking, it read as a bug of iDroid's.
 The GPU step offers CPU rendering to who asks for it, behind a dialog that says what to
 expect and can be confirmed only after a few seconds; Settings turns it off again. With it
@@ -163,8 +172,8 @@ scripts/build-gpu.sh lib bundle host shim
 ```
 
 For a phone or iPad, setup and boot try each driver at the normal floor first (unless
-`files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
-and system build). If none qualifies, the system driver next tries `M2V_SMALL_FLOOR=1`
+`files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package,
+system build and driver mode). If none qualifies, the system driver next tries `M2V_SMALL_FLOOR=1`
 without `--adapt`: native Vulkan 1.3+ drivers that only lack `shaderOutputLayer` or
 1024-thread compute workgroups (such as ARM Mali-G57/G68) qualify for full GPU composition
 (capped at 60 Hz). When PanVK precedes the system driver in the attempt order (explicit
@@ -333,6 +342,15 @@ scripts/test-gpu.sh /usr/local/bin/metalfetch 1168 2528 80 1 2 0 1 1 0 0 1 0 1 0
 scripts/test-gpu.sh /usr/local/bin/metalfetch 1168 2528 80 1 8 0 1 1 0 0 0 0 1 0 1 0 1 0 1   # SMALL: load colour 0 under a tight scissor
 ```
 
+Run `scripts/test-gpu.sh /usr/local/bin/metalroute` for the Maps route case (#3709).
+The first draw reads a pair of bytes as floats and varies blue by sample. The second
+reads the colour attachment and swaps red and green. Check all 32 × 32 pixels at
+one and four samples. The resolved BGRA bytes should be 0/37/211/255 and
+96/37/211/255 respectively (blue within one). On PowerVR DXT 26.1@6967606 the
+four-sample fetch used to fail pipeline creation and leave 96/211/37/255. Only
+that driver build uses the feedback loop in place of multisample tile reads.
+Where scaled vertex formats are missing the vertex shader reads the bytes itself.
+
 `SMALL` draws into 1/8 of each cell on both axes. With `READ0` and `NOSEED`, the first
 round clears the stored output and subsequent rounds load it, with no full-frame seed draw.
 Check every pixel, including those outside the scissor. For GPU timings compare the
@@ -427,6 +445,27 @@ long: compare the two on a phone whose governor holds its CPUs slow. iOS's own f
 under the hint too, in a second session (`the frame hint: a session of iOS's N threads`): ikernel
 names the thread that gives the compositor's swaps and the main thread of each process spawned as
 an app (`kFrameThread`).
+
+An app's main thread can spend most of a refresh preparing a frame that the
+host then copies quickly. The guest session reports the larger of the host's
+duration and the CPU time of the busiest participating app main thread
+between reports. This measures work over an interval. It cannot attribute
+that work to an individual picture. The compositor and SpringBoard do not
+take part in this measurement.
+
+The host checks at most one other candidate per report, rotating through
+the session. Two readings of an app's `/proc/<tid>/schedstat` counter
+between half a second and two seconds apart must show at least 12.5% of
+one CPU in use for that app to qualify. The selected thread is measured
+on each report. Missing or reset counters, long gaps and refresh changes
+leave the host's duration in use.
+
+To compare, pass `--no-guest-work-hint` to the GPU host. This keeps both
+sessions and targets and restores the host's duration for both. The
+`guest work:` log line, when sampled, counts measurements, how many
+exceeded the host's duration, mean CPU time and report errors. Check
+presentation intervals and power use at the same refresh rate. Android
+chooses how to respond to the hints, which can increase power consumption.
 
 `gpu-host --env M2V_TRACE_PASSES=16` samples one in 16 Metal command buffers. The
 `m2v-passes` line on retirement gives CPU recording, commit, scheduling and retirement
@@ -542,6 +581,17 @@ time, and the earliest swap it may be of is reported with none, in its frame's t
   `host.log`. `-USR2`: every thread's frames; one at a time (sampled every 130 ms, it
   ended the host once). The app's host: `adb shell run-as dev.idroid.panel sh -c 'kill
   -USR1 $(pidof libgpuhost.so)'`, into `files/gpu-host.log`.
+  The surface poll counters track batches, IDs checked and deferred checks (including
+  retries). With a host advertising `kSurfacePolling`, the kernel keeps the pages of
+  a released IOSurface until the host confirms the last GPU block is gone. A later
+  allocation or release retries busy IDs, so a Metal deallocator on the same thread
+  can run. Pending ranges stay in the shared table through the host reply and
+  page clear. A surviving process can retry after a poller dies. If a submitted
+  registration loses its reply, the kernel also requires `kSurfaceClientGone`
+  confirmation for that client before trusting absence. Older hosts use the
+  blocking `kSurfaceGone` request only on the final release of that GPU surface.
+  A timeout or an interrupted registration leaves the range reserved on those
+  hosts, without retrying a blocking wait on later allocations.
 - `adb shell kill -30 PID`: a guest process's threads, into `boot.log`
   ([docs/development.md](../docs/development.md)); the app's, as the app's user, into
   `files/ikernel.log`.
